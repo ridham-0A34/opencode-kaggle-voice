@@ -3,9 +3,9 @@
 CPU-only, keyless voice STT + TTS for the custom OpenCode Telegram bot, hosted on a private Kaggle kernel.
 
 - **STT:** faster-whisper `base` (int8, CPU) — ffmpeg decodes voice notes to raw PCM → numpy.
-- **TTS:** kokoro-onnx `kokoro-v1.0.int8.onnx` + `voices-v1.0.bin` (default voice `af_heart`, `en-us`) — WAV → OGG/Opus via ffmpeg.
+- **TTS:** kokoro-onnx `kokoro-v1.0.onnx` (fp32, ~325 MB) + `voices-v1.0.bin`, fallback order fp32 → int8 → fp16 (default voice `af_heart`, `en-us`); `KAGGLE_VOICE_KOKORO_MODEL` pins a model, `KAGGLE_VOICE_TTS_THREADS`/`TTS_THREADS` overrides thread count (default 2) — WAV → OGG/Opus via ffmpeg.
 - **Transport:** private Kaggle kernel (FastAPI/uvicorn, `enableGpu=false`, `enableTpu=false`, internet on) exposed through a Serveo SSH tunnel. Because Serveo drops single HTTP responses over ~5 s, STT/TTS use an **async job pattern**: `POST /stt|/tts` returns `202 {job_id}` immediately; the host polls `GET /jobs/{id}` and fetches audio from `GET /jobs/{id}/audio`.
-- **No API keys required.** The Telegram bot auto-resolves to the Kaggle kernel when no provider keys are configured; OpenAI/Groq/ElevenLabs/Deepgram remain available when keyed, and an opt-in public Kokoro HF Space fallback exists (default off; see privacy note).
+- **No API keys required.** The Telegram bot auto-resolves to the Kaggle kernel when no provider keys are configured; OpenAI/Groq/ElevenLabs/Deepgram remain available when keyed, and an opt-in public Kokoro HF Space fallback exists (default off; see privacy note). `/health` also returns `voices` (array of 54 voice names), `voices_count`, `tts_threads`.
 - **Safe defaults:** Telegram `autoApprove` defaults to `false`; kernel slug is configurable (no hardcoded username); health failures retry without stopping a running kernel; Serveo SSH host key is pinned; kernel self-exits when idle. No telephony.
 
 ## What it does
@@ -38,10 +38,10 @@ kernel_service.py                         (Kaggle CPU kernel, Python 3.13)
   FastAPI + uvicorn on :8000, private, enableGpu=false, enableTpu=false, internet on
   Pinned pip packages; optional model cache copied from attached Kaggle Dataset (/kaggle/input)
   STT: faster-whisper base int8 CPU; ffmpeg decode → s16le PCM → float32 → transcribe
-  TTS: kokoro-onnx (int8 ONNX) → WAV → ffmpeg OGG (libopus 32k) / WAV / MP3 (64k)
+  TTS: kokoro-onnx (fp32 default; int8/fp16 fallback) → WAV → ffmpeg OGG (libopus 32k) / WAV / MP3 (64k); worker threads set by TTS_THREADS (default 2)
   Auth: bearer token, constant-time compare; 401 otherwise
-  Jobs: POST → 202 {job_id}; 2 worker threads; GET /jobs/{id}; GET /jobs/{id}/audio
-  Idle shutdown after 1800 s without API activity (/health excluded; active jobs delay exit)
+  Jobs: POST → 202 {job_id}; worker threads (default 2, TTS_THREADS override); GET /jobs/{id}; GET /jobs/{id}/audio
+  Idle shutdown configurable end-to-end (kernel default 1800 s; `--idle-timeout`, env `OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`/`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`, or bot config `voice.kaggle.idleTimeoutSeconds`; `/health` excluded; active jobs delay exit)
   Markers: VOICE_API_URL, VOICE_API_TOKEN, READY=1, MODELS_PREEXISTING, KOKORO_MODEL
         ▼
 Telegram sendVoice (OGG/Opus voice note) / plain text reply
@@ -49,22 +49,29 @@ Telegram sendVoice (OGG/Opus voice note) / plain text reply
 
 ## Verified live & known limitations
 
-Verified live (Kaggle kernel + Serveo tunnel, before the review follow-up pins/cache):
-- Cold start wall time ~3–5 minutes, dominated by Kaggle scheduling; kernel setup itself ~30–40 s (`apt install espeak-ng ffmpeg`, pip install, ~142 MB model download).
-- A 278-char TTS request took ~45 s end-to-end (synthesis + Serveo job polling).
-- `kaggle-voice start` → `kaggle-voice tts` produces valid OggS audio; `kaggle-voice stt` returns a transcript; `kaggle-voice status` reports `kokoro-onnx` / `faster-whisper-base` loaded.
-
-Review follow-up changes (unit-tested with mocks; a fresh live cold start is recommended before relying on them):
-- Pinned pip versions; dataset model reuse; idle shutdown; pinned Serveo host key; health retries and non-destructive recovery; configurable slug/dataset; `autoApprove: false` default; opt-in Kokoro fallback.
+Verified live (Kaggle kernel + Serveo tunnel, branch `finish-voice-speedup`, 2026-12-26):
+- Cold start 266.97 s (~4.4 min) with kokoro-v1.0.onnx fp32 (~325 MB downloaded in 3.5 s), voices 0.29 s, Serveo ready (`MODELS_PREEXISTING=0`; Kaggle scheduling dominates).
+- Idle shutdown LIVE: `--idle-timeout 120` → `IDLE_SHUTDOWN idle_for=121.8s timeout=120s`, health 502; next cold start after idle 266.97 s.
+- Warm STT short note: 3.11 s total, transcript matched exactly.
+- Warm TTS fp32 2 threads: short 59 chars 4.53 s; medium 411 chars 19.11 s; long 1140 chars 56.09 s.
+- Chunked long reply (1140 chars → 5 chunks): first chunk ready 16.37 s, all 5 done 65.56 s; first audio ≈ 40 s earlier than single long TTS.
+- `/stop` cancels remaining chunks (no leftover voice notes, no full-text fallback after stop); chunk failure sends full reply text once (opt-in Kokoro fallback per failing chunk).
+- End-to-end warm short voice reply before Telegram send ≈ 11.4 s (STT 3.11 + OpenCode 3.8 + TTS 4.53); ≈ 19.9 s before. Telegram send stage NOT TESTED live.
+- Bot unit tests 204/204, helper 26/26 (MOCK); kernel tests 14/14 on Kaggle CPU with `fastapi`+`httpx` (LIVE, 0 skipped; baseline 11/11).
 
 Known limitations:
 - **Serveo caps any single response at ~5 s** (empty-body 502 above that), so job polling is required; the host polls every ~0.75 s (STT deadline 300 s, TTS 240 s).
 - **Serveo is a third-party reverse proxy, not end-to-end private transport.** It terminates HTTPS, so it can observe decrypted API requests/responses (audio, text, bearer token). See [Security, privacy and terms](#security-privacy-and-terms).
-- **Models are not persistent across fresh kernel sessions by default.** Each cold start downloads Kokoro int8 ONNX (~114 MB) + `voices-v1.0.bin` (~28 MB) from the GitHub release and faster-whisper `base` from Hugging Face into `/kaggle/working/voice_models`, reused only while the kernel stays alive (`MODELS_PREEXISTING=0` observed on a fresh session). Optionally attach a Kaggle Dataset of model files so startup copies from `/kaggle/input` instead of downloading.
-- Kernel stops at its Kaggle session timeout (~12 h) and self-exits after 30 min idle by default (`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`); the next voice request cold-starts it.
+- **Models are not persistent across fresh kernel sessions by default.** Each cold start downloads Kokoro fp32 ONNX (`kokoro-v1.0.onnx`, ~325 MB) + `voices-v1.0.bin` (~28 MB) from the GitHub release and faster-whisper `base` from Hugging Face into `/kaggle/working/voice_models`, reused only while the kernel stays alive (`MODELS_PREEXISTING=0` observed on a fresh session). Optionally attach a Kaggle Dataset of model files so startup copies from `/kaggle/input` instead of downloading.
+- Kernel stops at its Kaggle session timeout (~12 h) and self-exits after idle (`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`, default 1800 s in kernel; configurable end-to-end); the next voice request cold-starts it.
 - TTS capped at 5000 chars; STT capped at 25 MB. Long answers fall back to text per existing bot logic.
 - Requires outbound SSH (Serveo) and internet on both host and kernel.
 - No telephony; no phone calls.
+- **Telegram `sendMessageDraft` streaming was NOT implemented:** `opencode run --format json` emits complete step text at the end of each step (no incremental token deltas), so there is no partial text to stream; the bot uses only final-answer text from the step whose `step_finish.reason` is `"stop"` (falls back to the last step). See "Streaming / progress" under [Security, privacy and terms](#security-privacy-and-terms).
+- **Permission behavior (`autoApprove: false`):** live tests on OpenCode v2.6.7 with `opencode run --format json` and no `--auto` showed tested shell actions (in-workdir write, outside-workdir write, network curl, outside read) were allowed without a prompt or hang. Interactive permission prompts exist only in TUI/web, and no programmatic Approve/Deny endpoint for `run` was confirmed, so no Approve/Deny buttons were added. If a JSON event or stderr indicates a permission/approval request or denial, the bot stops the run and sends a clear warning message. When `autoApprove` is `true`, startup logs a `WARNING` and the online notice includes a warning line.
+- **Two TTS jobs at once contend:** live on the fp32 kernel, two simultaneous TTS jobs slowed each other about 2× (medium 401 chars 17.3 s single → 32.6 s concurrent; 288-char chunk 14.2 s single → 32.5 s concurrent; both finished in 36.1 s wall). Voice chunks for one chat are generated in order; two chats requesting voice at the same time share the same 2-worker kernel and will slow each other.
+- **Spoken text keeps short inline code names:** `toSpeakable()` now keeps single-line inline code spans of 40 characters or fewer (backticks stripped) instead of dropping them; longer inline code and fenced code blocks are still removed.
+- **Telegram `sendMessage` send time live and `/stop` during a real Telegram reply: NOT TESTED.**
 
 ## Configuration
 
@@ -95,7 +102,7 @@ Copy `config/telegram-bot.example.json` (installer copies it only if missing) an
 "voice": {
   "enabled": true,
   "replyWithVoice": true,
-  "kaggle": { "slug": "", "dataset": "" },
+  "kaggle": { "slug": "", "dataset": "", "idleTimeoutSeconds": 1800 },
   "tts": { "provider": "auto", "kokoroFallback": false }
 }
 ```
@@ -103,6 +110,8 @@ Copy `config/telegram-bot.example.json` (installer copies it only if missing) an
 - `autoApprove` is `false` by default; the bot passes `--auto` to `opencode run` only when it is explicitly `true`.
 - `voice.kaggle.slug` / `dataset` are optional (`""` means auto-resolve).
 - `voice.tts.kokoroFallback` defaults to `false`. When explicitly `true` (or `KOKORO_TTS_FALLBACK=1`), a failed Kaggle TTS call sends the speakable reply text to the public Kokoro HF Space (`pendrokar-kokoro-tts.hf.space`) and returns its MP3 — only enable if you accept sending reply text to that third party.
+- `voice.kaggle.idleTimeoutSeconds` sets the kernel idle timeout in seconds (default `1800`; the kernel keeps 1800 s when unset). Host precedence: `--idle-timeout` flag > env `OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS` (alias `KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`) > this config value. The kernel exits after that many seconds without voice API activity (`/health` does not count; active jobs delay exit); the next voice request cold-starts it. In the kernel env, `<= 0` disables idle shutdown.
+- **New Kaggle account with no kernels:** username auto-detection reads the cached `username` in `~/.kaggle/remote.json` (populated by `kaggle-remote auth`) or the owner of an existing kernel from Kaggle `ListKernels`. If neither exists (brand-new account, zero kernels, no cached username), the helper cannot guess the username and exits with instructions: set `voice.kaggle.slug` once (e.g. `"yourname/opencode-voice"`), or pass `--slug owner/slug` / set `OPENCODE_KAGGLE_VOICE_SLUG`.
 
 ## Key facts (state correctly)
 
@@ -111,22 +120,23 @@ Copy `config/telegram-bot.example.json` (installer copies it only if missing) an
 | Kernel | private Kaggle CPU kernel, Python 3.13, `enableGpu=false`, `enableTpu=false`, internet enabled |
 | Kernel slug | configurable; default `<kaggle-username>/opencode-voice`; no hardcoded account |
 | STT model | faster-whisper `base`, `device="cpu"`, `compute_type="int8"`, ffmpeg raw PCM → numpy float32 |
-| TTS model | kokoro-onnx `kokoro-v1.0.int8.onnx` + `voices-v1.0.bin`, default `af_heart` / `en-us` / 1.0x, default format `ogg` |
-| Job pattern | `POST /stt|/tts` → HTTP 202 `{job_id}`; worker threads; `GET /jobs/{id}` and `/jobs/{id}/audio` |
+| TTS model | kokoro-onnx `kokoro-v1.0.onnx` (fp32, ~325 MB) + `voices-v1.0.bin`, fallback fp32 → int8 → fp16; default `af_heart` / `en-us` / 1.0x, default format `ogg`; threads default 2 (`KAGGLE_VOICE_TTS_THREADS`/`TTS_THREADS`) |
+| Job pattern | `POST /stt|/tts` → HTTP 202 `{job_id}`; worker threads (default 2, `TTS_THREADS`); `GET /jobs/{id}` and `/jobs/{id}/audio` |
+| /health fields | `ok`, `tts_provider`, `tts_model`, `stt_model`, `models_dir`, `kokoro_loaded`, `whisper_loaded`, `jobs_queued`, plus `voices` (54 names), `voices_count`, `tts_threads` (does not refresh idle timer) |
 | Pinned kernel packages | `kokoro-onnx==0.7.0`, `onnxruntime==1.32.0`, `faster-whisper==1.2.1`, `fastapi==0.168.5`, `uvicorn==0.58.0`, `python-multipart==0.0.37`, `numpy==2.5.5` |
 | Serveo | drops single responses >~5 s → polling required; HTTPS terminated by Serveo; SSH host key pinned |
 | Serveo host key | `ssh-ed25519` fingerprint `SHA256:GnmVK+70U6GqbupoV+gg7LnHHUsW1IjrK0cLqvDJxIk` |
 | Models dir | `/kaggle/working/voice_models`, reused while kernel alive; optional `/kaggle/input` dataset copy; not persistent across fresh sessions otherwise |
-| Idle shutdown | `IDLE_TIMEOUT_SECONDS` default 1800 s; `/health` does not count as activity; active jobs block exit; env `KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS` (<=0 disables) |
+| Idle shutdown | configurable end-to-end (kernel default 1800 s; `--idle-timeout` on `start`/`ensure`/`/warm`, env `OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`/`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`, or bot config `voice.kaggle.idleTimeoutSeconds`; `/health` does not count as activity; active jobs block exit; <=0 disables) |
 | Health recovery | retries with backoff (default 3 attempts, 500 ms base); relaunch only when Kaggle status is terminal; otherwise clear non-destructive error |
-| Cold start | ~3–5 min (Kaggle scheduling dominates; setup ~40 s) |
-| Long TTS example | 278 chars took ~45 s |
+| Cold start | 266.97 s (~4.4 min) LIVE with fp32 model (~325 MB download); Kaggle scheduling dominates |
+| Long TTS example | fp32 2 threads: short 59 chars 4.53 s; medium 411 chars 19.11 s; long 1140 chars 56.09 s (int8 278 chars was ~45 s, earlier run) |
 | Auth | random bearer token per session; constant-time compare; 401 otherwise; emitted only as private kernel-log marker for host discovery (helper redacts it) |
 | Session file | `~/.local/share/opencode-kaggle-voice/session.json` (mode 600) |
 | Telegram `autoApprove` | default `false` (explicit `true` required for `--auto`); voice transcript echoed when off |
 | API keys | none required for Kaggle keyless path; Kokoro fallback opt-in and keyless |
-| Commands | `/voice on|off|status`; `/model` validates exact ref / shorthand (`hy4`) / unknown |
-| Telegram reply | voice notes via `sendVoice` (OGG/Opus from kaggle; MP3 from other providers); text fallback |
+| Commands | `/voice on|off|status|name <voice>|speed <value>`; `/warm`; `/model` validates exact ref / shorthand (`hy4`) / unknown |
+| Telegram reply | long replies split into sentence-boundary chunks (~300 target, max 400 chars, never mid-word) sent as separate voice notes; `/stop` cancels remaining chunks; voice notes via `sendVoice` (OGG/Opus from kaggle; MP3 from other providers); text fallback |
 | No telephony | correct |
 
 ## Repository tree
@@ -153,10 +163,12 @@ opencode-telegram-voice/
 │       └── scripts/
 │           └── lamejs.js             # vendored @breezystack/lamejs v1.2.7 (LGPL-3.0)
 ├── tests/
-│   ├── voice-test.mjs                # isolated mock suite (148/148)
-│   └── kernel_service_test.py        # Python unit tests (no models/network)
+│   ├── voice-test.mjs                # isolated mock suite (204/204)
+│   ├── kaggle-voice-extra-test.mjs   # isolated mock suite (26/26)
+│   └── kernel_service_test.py        # Python unit tests (14/14 on Kaggle CPU with fastapi+httpx)
 ├── docs/
-│   └── kaggle-voice-verification.txt # live verification report (earlier pre-hardening run)
+│   ├── kaggle-voice-verification.txt # live verification report (earlier pre-hardening run)
+│   └── performance.md                # live performance numbers (before/after, LIVE/MOCK/NOT TESTED)
 ├── THIRD_PARTY_NOTICES.md
 └── .gitignore
 ```
@@ -221,7 +233,7 @@ chmod 600 ~/.config/opencode/telegram-bot.json
 `kaggle-voice` (host helper for the Kaggle voice service):
 
 ```
-kaggle-voice start [--slug owner/slug] [--dataset owner/dataset] [--timeout s] [--start-timeout s]
+kaggle-voice start [--slug owner/slug] [--dataset owner/dataset] [--idle-timeout s] [--timeout s] [--start-timeout s]
 kaggle-voice ensure        # lazy warm/start, single-flight
 kaggle-voice stop
 kaggle-voice status
@@ -237,11 +249,11 @@ kaggle-voice tts <text> [--slug owner/slug] [--dataset owner/dataset] [--out fil
 opencode-telegram {start|stop|restart|status|logs [lines]|run}
 ```
 
-Bot commands in Telegram: `/help`, `/new`, `/session`, `/status`, `/stop`, `/model provider/model|reset`, `/cd [path]`, `/voice on|off|status`.
+Bot commands in Telegram: `/help`, `/new`, `/session`, `/status`, `/stop`, `/model provider/model|reset`, `/cd [path]`, `/voice on|off|status|name <voice>|speed <value>`, `/warm`.
 
 ## API endpoints (kernel, bearer auth)
 
-- `GET /health` → `{ok, tts_provider, tts_model, stt_model, models_dir, voices_count, kokoro_loaded, whisper_loaded, jobs_queued}` (does not refresh idle timer)
+- `GET /health` → `{ok, tts_provider, tts_model, stt_model, models_dir, voices_count, voices, kokoro_loaded, whisper_loaded, jobs_queued, tts_threads}` (does not refresh idle timer; `voices` is an array of 54 voice names)
 - `POST /stt` (multipart `file`, optional `language`, 25 MB cap) → `202 {job_id, status}`
 - `POST /tts` (JSON `{text, voice?, speed?, lang?, format?}`, 5000 char cap, default `ogg`) → `202 {job_id, status, format}`
 - `GET /jobs/{job_id}` → `{status: queued|running|done|error, result?, error?}`
@@ -260,34 +272,40 @@ Host helper (`kaggle-voice.mjs`):
 
 Telegram bot (`opencode-telegram-bot.mjs`):
 - `OPENCODE_TELEGRAM_CONFIG` (default `~/.config/opencode/telegram-bot.json`), `OPENCODE_TELEGRAM_STATE_DIR`
-- `OPENCODE_KAGGLE_VOICE_SLUG` / `KAGGLE_VOICE_SLUG`, `OPENCODE_KAGGLE_VOICE_DATASET` / `KAGGLE_VOICE_DATASET`, `KOKORO_TTS_FALLBACK` (`1`/`true` enables opt-in fallback)
+- `OPENCODE_KAGGLE_VOICE_SLUG` / `KAGGLE_VOICE_SLUG`, `OPENCODE_KAGGLE_VOICE_DATASET` / `KAGGLE_VOICE_DATASET`, `KOKORO_TTS_FALLBACK` (`1`/`true` enables opt-in fallback), `OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS` / `KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS` (idle timeout seconds forwarded to the kernel)
 - Provider keys/overrides: `STT_API_KEY`, `TTS_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`, `ELEVENLABS_API_KEY`, `DEEPGRAM_API_KEY`, `STT_PROVIDER`, `TTS_PROVIDER`, `STT_API_URL`, `TTS_API_URL`, `STT_MODEL`, `TTS_MODEL`, `STT_LANGUAGE`, `TTS_VOICE`, `KOKORO_TTS_API_URL`, `KOKORO_TTS_LANG`, `KOKORO_TTS_SPEED`
 - Optional path overrides: `OPENCODE_TELEGRAM_VOICE_HELPER`, `OPENCODE_TELEGRAM_LAMEJS`
 
 Kernel (`kernel_service.py`):
 - `KAGGLE_VOICE_WORK` (default `/kaggle/working`), `KAGGLE_VOICE_INPUT_DIR` (default `/kaggle/input`), `KAGGLE_VOICE_LOG_DIR` (default `/tmp/kaggle-voice-logs`)
-- `KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS` (alias `VOICE_IDLE_TIMEOUT_SECONDS`; default `1800`; `<=0` disables idle shutdown)
+- `KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS` (alias `VOICE_IDLE_TIMEOUT_SECONDS`; default `1800`; `<=0` disables idle shutdown; also settable end-to-end via `--idle-timeout`, env `OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`/`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`, or bot config `voice.kaggle.idleTimeoutSeconds`)
+- `KAGGLE_VOICE_KOKORO_MODEL` (kernel env: pins a Kokoro model file such as `kokoro-v1.0.int8.onnx`; fallback fp32 → int8 → fp16 still applies if it fails), `KAGGLE_VOICE_TTS_THREADS` / `TTS_THREADS` (kernel env: TTS thread count, default 2)
 
 ## Testing
 
 ```bash
-node tests/voice-test.mjs          # 148/148 pass
-node --check bin/kaggle-voice.mjs bin/opencode-telegram-bot.mjs tests/voice-test.mjs
-python3 tests/kernel_service_test.py   # on Python 3.11+ (fastapi/httpx optional)
+node tests/voice-test.mjs          # 204/204 pass
+node tests/kaggle-voice-extra-test.mjs   # 26/26 pass
+node --check bin/kaggle-voice.mjs bin/opencode-telegram-bot.mjs tests/voice-test.mjs tests/kaggle-voice-extra-test.mjs
+python3 tests/kernel_service_test.py   # on Python 3.11+; install fastapi+httpx so endpoint tests are not skipped (14/14, 0 skipped; baseline 11/11)
 ```
 
-`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default, and opt-in Kokoro fallback.
+`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default/warning, opt-in Kokoro fallback, voice chunking + `/stop` cancellation + chunk-failure full-text fallback, `/voice name`/`speed`, `/warm`, final-answer-only JSON extraction, and permission-signal handling.
 
-`tests/kernel_service_test.py` covers pinned package specs, Serveo known_hosts + SSH options, auth/idle/job helpers, dataset asset discovery, and FastAPI endpoint validation (FastAPI `TestClient` tests skip automatically if unavailable). The Termux host has no Python; run it in a Python 3.11+ environment (e.g. a Kaggle CPU session) with `fastapi` + `httpx` for the endpoint tests.
+`tests/kaggle-voice-extra-test.mjs` is isolated and mocks the same way; covers slug resolution (saved session, env, config, ListKernels discovery, zero-kernel error) and idle-timeout resolution/injection into the kernel source.
+
+`tests/kernel_service_test.py` covers pinned package specs, Serveo known_hosts + SSH options, auth/idle/job helpers, dataset asset discovery, and FastAPI endpoint validation. The Termux host has no Python; run it in a Python 3.11+ environment (e.g. a Kaggle CPU session) with `fastapi` + `httpx` installed so the endpoint tests are not skipped (14/14, 0 skipped; baseline 11/11).
 
 ## Security, privacy and terms
 
-- **Kaggle Terms of Service:** this project runs a persistent HTTP API server inside a Kaggle kernel and exposes it via a tunnel. Verify the current [Kaggle Terms of Use](https://www.kaggle.com/terms) before using it beyond personal experimentation; using Kaggle resources as an always-on/public API backend may violate Kaggle's terms and put your Kaggle account at risk (limits, suspension). Kaggle session/usage limits apply; this is not a production hosting service.
-- **Serveo is a third-party reverse proxy (no end-to-end privacy):** Serveo terminates HTTPS and forwards HTTP to the kernel, so it can observe decrypted API requests and responses — voice audio, transcript/TTS text, and the bearer token. Per Serveo's privacy policy, it logs incoming HTTP request URLs and may manually access them for abuse review (and notes that anonymous tunnel subdomains expose the connecting IP address; here that is the Kaggle kernel's egress IP). Treat the tunnel URL/token and voice content as exposed to Serveo; check Serveo's terms before use. Do not send secrets or regulated data through this path.
+- **Not legal advice:** the following records publicly available terms/policy text and factual observations only (researched 2026-12-26); it does not interpret enforceability and is not permission from Kaggle or Serveo. Confirm current terms directly with each provider before relying on them.
+- **Kaggle Terms of Use ([https://www.kaggle.com/terms](https://www.kaggle.com/terms), accessed 2026-12-26):** the Terms are silent on running a persistent API/STT-TTS server inside a Kaggle notebook kernel and on exposing a kernel via an SSH/Serveo reverse tunnel — no notebook/kernel/server/tunnel/API clause exists (a keyword scan found zero relevant matches). Constraints that do apply: personal/non-commercial use only (Section 3); prohibits crawling/scraping/automated access (Section 4 item 3) and cryptomining (Section 4 item 7); Kaggle may terminate or suspend access at its sole discretion, especially for breach (Section 13). Silent is not permission; using Kaggle resources as an always-on/public API backend may put your Kaggle account at risk (limits, suspension). Kaggle session/usage limits apply; this is not a production hosting service.
+- **Serveo Terms ([https://serveo.net/terms/](https://serveo.net/terms/), accessed 2026-12-26):** Serveo explicitly provides a reverse-proxy/SSH tunnel service to "expose local servers and services to the internet" (homepage example `ssh -R 80:localhost:3000 serveo.net`), intended for "development, testing, receiving webhooks, and sharing demonstrations." It does not explicitly prohibit running a local FastAPI/STT-TTS server and tunneling it; acceptable-use prohibitions target unlawful content, fraud, malware, phishing, spam, DoS/port-scanning, and high-risk use. Serveo logs incoming HTTP request URLs and may manually access them for abuse review; it may retain a bounded sample of HTTP responses (normally ~7 days) for phishing/malware/abuse review, does not retain request bodies or decrypt encrypted raw TCP traffic, and exposes anonymous users' originating IP address in the subdomain/response header. Termination/suspension is at Serveo's "sole discretion … without prior notice or liability, for any reason whatsoever." Treat the tunnel URL/token and voice content as exposed to Serveo; check Serveo's terms before use. Do not send secrets or regulated data through this path.
 - **SSH host-key verification is pinned:** `kernel_service.py` writes Serveo's published Ed25519 host key (`SHA256:GnmVK+70U6GqbupoV+gg7LnHHUsW1IjrK0cLqvDJxIk`) to `/tmp/kaggle-voice-logs/serveo_known_hosts` (mode 600) and runs SSH with `StrictHostKeyChecking=yes`, `HostKeyAlgorithms=ssh-ed25519`, `UpdateHostKeys=no`, and that `UserKnownHostsFile`. `GlobalKnownHostsFile=/dev/null` only ignores unrelated system keys; verification is not disabled. If Serveo rotates its host key, verify the new fingerprint in Serveo's docs before updating `SERVEO_HOST_KEY`.
 - **Secrets:** Kaggle token (`~/.kaggle/access_token`, mode 600) is never logged or printed. The per-session voice API token is stored only in `session.json` (mode 600); the kernel emits it only as a private kernel-log marker (`VOICE_API_TOKEN=...`) for host discovery, and the host helper redacts both that marker and the saved token from CLI/error output (`kaggle-voice logs` included). Bot token and Telegram `file.bot...` download URLs are never logged. Keep config, session files, and logs private.
 - **Optional Kokoro HF Space fallback:** default off; when enabled, reply text is sent to the public `pendrokar-kokoro-tts.hf.space` Gradio Space (subject to its own availability and privacy terms).
 - **Costs:** no provider API keys are required for the default Kaggle path; models are free/public. Paid providers (OpenAI/Groq/ElevenLabs/Deepgram) are optional and billed by those providers when configured.
+- **Streaming / progress:** Telegram `sendMessageDraft` streaming was not implemented. `opencode run --format json` emits complete step text at the end of each step (no incremental token deltas — short sample: `step_start → text (complete) → step_finish`), so there is no partial text to stream and it was not faked. The bot uses only final-answer text from the step whose `step_finish.reason` is `"stop"` (falls back to the last step), so intermediate notes/tool output are not sent or spoken.
 
 ## Troubleshooting
 
@@ -295,7 +313,7 @@ python3 tests/kernel_service_test.py   # on Python 3.11+ (fastapi/httpx optional
 - **Serveo reconnect/sync:** the kernel supervisor auto-restarts the tunnel and re-emits `VOICE_API_URL`. Run `kaggle-voice sync` to refresh a saved session's URL/token from the latest log markers; `kaggle-voice logs` shows the kernel log tail.
 - **`Host key verification failed`:** Serveo may have rotated its SSH host key. Verify the new fingerprint from Serveo's official docs, then update `SERVEO_HOST_KEY` / `SERVEO_HOST_KEY_FINGERPRINT` in `kernel_service.py` and redeploy.
 - **Slug error:** pass `--slug owner/slug`, set `OPENCODE_KAGGLE_VOICE_SLUG`, or set `voice.kaggle.slug` in the bot config. Invalid values must be `owner/slug`.
-- **Cold start / idle shutdown:** first request after idle takes minutes; subsequent requests reuse the warm kernel until idle timeout (30 min default) or Kaggle session timeout (~12 h).
+- **Cold start / idle shutdown:** first request after idle takes minutes (~4.4 min LIVE with fp32); subsequent requests reuse the warm kernel until idle timeout (kernel default 1800 s; configurable end-to-end) or Kaggle session timeout (~12 h).
 - **401:** the saved `apiUrl`/`token` is stale; run `kaggle-voice sync` (resync from markers) or `kaggle-voice stop && kaggle-voice start`.
 - **`/model hy4`:** shorthand resolves to a unique model list match (`opencode/hy4-flash-free`); ambiguous or unknown refs are rejected.
 - **PyAV:** STT decodes audio with ffmpeg → raw PCM, bypassing `faster-whisper`'s PyAV `decode_audio` path.

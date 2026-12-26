@@ -1292,6 +1292,27 @@ function reset() {
   assert(!delivered65 || !delivered65.includes('OpenCode requested permission or was denied'), '65: plain error is not a permission warning', delivered65);
   clearEnv();
 
+  // 66. A: /stop before the first chunk finishes -> no voice notes and no full-text fallback
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const s66Chat = '123456789';
+  const abort66 = new AbortController();
+  abort66.abort();
+  runs.set(s66Chat, { voiceAbort: abort66, stopped: true, proc: null, chatId: s66Chat });
+  try {
+    await handleVoiceReply(s66Chat, 777, 'One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten. '.repeat(10));
+    const sv66 = callsContaining('/sendVoice');
+    const sm66 = callsContaining('/sendMessage');
+    assert(sv66.length === 0, '66: stopped before first chunk -> no voice note sent', String(sv66.length));
+    assert(sm66.length === 0, '66: stopped before first chunk -> no full text fallback sent', String(sm66.length));
+    const edits66 = callsContaining('/editMessageText');
+    assert(edits66.some((c) => String(c.body.raw || '').includes('Stopped')), '66: placeholder marked stopped');
+  } finally {
+    runs.delete(s66Chat);
+    queues.delete(s66Chat);
+    clearEnv();
+  }
+
 // ---------- report ----------
   let pass = 0, fail = 0;
   const lines = ['Telegram voice-note / voice-chat support — mock test report', '', 'Tests:'];

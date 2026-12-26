@@ -985,10 +985,10 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
     fullTextDelivered = true;
     await deliverResponse(chatId, placeholderId, finalText);
   };
+  let placeholderDeleted = false;
   if (voiceOn && speakable.length) {
     const chunks = splitVoiceChunks(speakable, vcfg.maxVoiceChars);
     const tts = ttsForChat(vcfg.tts, cs);
-    let placeholderDeleted = false;
     for (let i = 0; i < chunks.length; i++) {
       if (abortSignal && abortSignal.aborted) break;
       let audio = null;
@@ -1036,6 +1036,14 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
       }
       if (i < chunks.length - 1) await sleep(0); // yield so a concurrent /stop can cancel remaining chunks
     }
+  }
+  const stopped = !!(abortSignal && abortSignal.aborted);
+  if (stopped) {
+    // /stop cancelled the remaining voice chunks: do not send fallback text.
+    if (!voiceSent && placeholderId && !placeholderDeleted) {
+      await editStatus(chatId, placeholderId, '⏹ Stopped.');
+    }
+    return;
   }
   if (!voiceSent || truncated || vcfg.replyTextAlso) {
     if (!fullTextDelivered) await deliverResponse(chatId, placeholderId, finalText);
