@@ -1,4 +1,4 @@
-# opencode-kaggle-voice
+# opencode-telegram-voice
 
 CPU-only, keyless voice STT + TTS for the custom OpenCode Telegram bot, hosted on a private Kaggle kernel.
 
@@ -132,12 +132,13 @@ Copy `config/telegram-bot.example.json` (installer copies it only if missing) an
 ## Repository tree
 
 ```
-opencode-kaggle-voice/
+opencode-telegram-voice/
+├── LICENSE                           # MIT (project code; third-party notices below)
 ├── README.md
 ├── config/
 │   └── telegram-bot.example.json     # safe placeholder template (autoApprove false)
 ├── scripts/
-│   └── install.sh                    # POSIX/bash installer (see below)
+│   └── install.sh                    # portable installer with backups (see below)
 ├── bin/
 │   ├── kaggle-voice                  # bash wrapper (755)
 │   ├── kaggle-voice.mjs              # Node host helper / library (755)
@@ -154,6 +155,8 @@ opencode-kaggle-voice/
 ├── tests/
 │   ├── voice-test.mjs                # isolated mock suite (148/148)
 │   └── kernel_service_test.py        # Python unit tests (no models/network)
+├── docs/
+│   └── kaggle-voice-verification.txt # live verification report (earlier pre-hardening run)
 ├── THIRD_PARTY_NOTICES.md
 └── .gitignore
 ```
@@ -174,18 +177,20 @@ opencode-kaggle-voice/
 ### Via installer (`scripts/install.sh`)
 
 ```bash
-cd ~/opencode-kaggle-voice
+cd ~/opencode-telegram-voice
 bash scripts/install.sh          # installs everything
 bash scripts/install.sh --no-bot # skip Telegram bot files/config (kaggle-voice only)
 ```
 
 The installer copies `bin/*` to `${HOME}/.local/bin`, `kernel_service.py` to
 `${HOME}/.local/share/opencode-kaggle-voice/kernel_service.py`, skills to
-`${HOME}/.config/opencode/skills/`, sets `755` on bin files and `600` on the kernel,
-and copies `config/telegram-bot.example.json` to
+`${HOME}/.config/opencode/skills/`, sets `755` on bin files and `600` on the kernel
+and skill files, and copies `config/telegram-bot.example.json` to
 `~/.config/opencode/telegram-bot.json` **only if missing** (mode 600) with a warning
-to fill in the token/chat ID. It never overwrites existing config or session state,
-and does not touch `~/.local/share/opencode-kaggle-voice/session.json`.
+to fill in the token/chat ID. Existing files that would change are first backed up
+as `<file>.bak.<timestamp>` (same-second runs share a suffix). It never overwrites
+existing config or session state, and does not touch
+`~/.local/share/opencode-kaggle-voice/session.json`.
 
 ### Manual
 
@@ -298,4 +303,6 @@ python3 tests/kernel_service_test.py   # on Python 3.11+ (fastapi/httpx optional
 
 ## Third-party attribution
 
-See `THIRD_PARTY_NOTICES.md` for kokoro-onnx (MIT), faster-whisper (MIT), `@breezystack/lamejs` v1.2.7 (LGPL-3.0, vendored), and model/voices download sources. This repo carries no `LICENSE` file; none is invented here.
+See `THIRD_PARTY_NOTICES.md` for kokoro-onnx (MIT), faster-whisper (MIT), `@breezystack/lamejs` v1.2.7 (LGPL-3.0, vendored), and model/voices download sources. Project code is MIT-licensed (see `LICENSE`); third-party components remain under their own licenses.
+
+A historical live verification report from an earlier run (before the hardening follow-up) is in `docs/kaggle-voice-verification.txt`.

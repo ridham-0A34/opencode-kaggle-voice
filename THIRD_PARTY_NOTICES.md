@@ -40,4 +40,4 @@ This package bundles or downloads the following third-party components.
 - **Telegram Bot API** transports messages/voice notes under Telegram's terms.
 
 ## Repository license
-This repository carries no `LICENSE` file; none is invented or assumed here. Third-party components remain under their respective licenses listed above.
+Project code in this repository is licensed under the MIT License (see `LICENSE`). Third-party components remain under their respective licenses listed above; in particular, the vendored `@breezystack/lamejs` source is LGPL-3.0 and is not relicensed by the MIT license.
