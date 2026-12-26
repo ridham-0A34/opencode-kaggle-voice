@@ -376,6 +376,22 @@ function defaultTtsVoice(provider) {
   return { elevenlabs: '21m00Tcm4TlvDq8ikWAM' }[provider] || '';
 }
 
+function kaggleSlugSetting() {
+  const env = envStr('OPENCODE_KAGGLE_VOICE_SLUG') || envStr('KAGGLE_VOICE_SLUG');
+  if (env) return env;
+  const vc = config.voice && typeof config.voice === 'object' ? config.voice : {};
+  const k = vc.kaggle && typeof vc.kaggle === 'object' ? vc.kaggle : {};
+  return String(k.slug || '').trim();
+}
+
+function kaggleDatasetSetting() {
+  const env = envStr('OPENCODE_KAGGLE_VOICE_DATASET') || envStr('KAGGLE_VOICE_DATASET');
+  if (env) return env;
+  const vc = config.voice && typeof config.voice === 'object' ? config.voice : {};
+  const k = vc.kaggle && typeof vc.kaggle === 'object' ? vc.kaggle : {};
+  return String(k.dataset || '').trim();
+}
+
 function resolveStt(sec) {
   if (!sec || typeof sec !== 'object') return null;
   const envProvider = envStr('STT_PROVIDER');
@@ -416,6 +432,8 @@ function resolveTts(sec) {
   if (kokoroSpeed < 0.5) kokoroSpeed = 0.5;
   if (kokoroSpeed > 2) kokoroSpeed = 2;
   const kokoroVoice = voice || String(kokoroSec.voice || KOKORO_DEFAULT_VOICE).trim();
+  const fallbackEnv = envStr('KOKORO_TTS_FALLBACK').toLowerCase();
+  const kokoroFallback = sec.kokoroFallback === true || fallbackEnv === '1' || fallbackEnv === 'true';
 
   function kokoroResult() {
     return {
@@ -436,6 +454,7 @@ function resolveTts(sec) {
       model: '',
       voice: kokoroVoice,
       kokoro: { apiUrl: kokoroApiUrl, lang: kokoroLang, speed: kokoroSpeed },
+      kokoroFallback,
     };
   }
 
@@ -473,6 +492,8 @@ function resolveVoiceConfig() {
     replyWithVoice: vc.replyWithVoice !== false,
     maxVoiceChars,
     replyTextAlso: vc.replyTextAlso === true,
+    kaggleSlug: kaggleSlugSetting(),
+    kaggleDataset: kaggleDatasetSetting(),
     stt: resolveStt(vc.stt),
     tts: resolveTts(vc.tts),
   };
@@ -549,7 +570,14 @@ async function transcribeVoiceBuffer(buffer, mimeType, vcfg, onColdStart) {
     case 'groq': return sttGroq(buffer, mimeType, stt);
     case 'elevenlabs': return sttElevenlabs(buffer, mimeType, stt);
     case 'deepgram': return sttDeepgram(buffer, mimeType, stt);
-    case 'kaggle': return (await voiceStt(buffer, 'voice.ogg', { mime: mimeType, language: stt.language, onColdStart })).text;
+    case 'kaggle': {
+      const slug = (vcfg && vcfg.kaggleSlug) || kaggleSlugSetting();
+      const dataset = (vcfg && vcfg.kaggleDataset) || kaggleDatasetSetting();
+      const opts = { mime: mimeType, language: stt.language, onColdStart };
+      if (slug) opts.slug = slug;
+      if (dataset) opts.dataset = dataset;
+      return (await voiceStt(buffer, 'voice.ogg', opts)).text;
+    }
     default: throw new Error(`Unknown STT provider: ${stt.provider}`);
   }
 }
@@ -603,6 +631,9 @@ async function handleVoiceMessage(chatId, msg) {
     await safeSend(chatId, '🎙 I could not transcribe anything from that voice message.');
     return;
   }
+  if (!shouldAutoApprove(config)) {
+    await safeSend(chatId, `🎙 Heard: ${truncate(transcript, 500)}`);
+  }
   await enqueueMessage(chatId, transcript, { voiceOriginated: true });
 }
 
@@ -650,14 +681,17 @@ async function ttsDeepgram(input, tts) {
   return Buffer.from(ab);
 }
 
-async function ttsKaggle(input, tts, onColdStart) {
-  const res = await voiceTts(input, {
+async function ttsKaggle(input, tts, onColdStart, slug, dataset) {
+  const opts = {
     voice: tts.voice || '',
     speed: (tts.kokoro && tts.kokoro.speed) !== undefined ? tts.kokoro.speed : 1,
     lang: (tts.kokoro && tts.kokoro.lang) || 'en-us',
     format: 'ogg',
     onColdStart,
-  });
+  };
+  if (slug) opts.slug = slug;
+  if (dataset) opts.dataset = dataset;
+  const res = await voiceTts(input, opts);
   return { buffer: res.buffer, mime: res.mime, format: res.format };
 }
 
@@ -819,13 +853,13 @@ async function ttsKokoro(input, tts) {
   return wavToMp3(wav);
 }
 
-async function synthesizeSpeech(input, tts) {
+async function synthesizeSpeech(input, tts, opts = {}) {
   if (!tts) throw new Error('TTS provider not configured');
   switch (tts.provider) {
     case 'openai': return ttsOpenai(input, tts);
     case 'elevenlabs': return ttsElevenlabs(input, tts);
     case 'deepgram': return ttsDeepgram(input, tts);
-    case 'kaggle': return (await ttsKaggle(input, tts)).buffer;
+    case 'kaggle': return (await ttsKaggle(input, tts, opts.onColdStart, opts.slug, opts.dataset)).buffer;
     case 'kokoro': return ttsKokoro(input, tts);
     default: throw new Error(`Unknown TTS provider: ${tts.provider}`);
   }
@@ -853,16 +887,41 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
   if (truncated) speakable = speakable.slice(0, vcfg.maxVoiceChars);
   let voiceSent = false;
   if (voiceOn) {
+    let audio = null;
+    let viaKokoroFallback = false;
     try {
-      const audio = await synthesizeSpeech(speakable, vcfg.tts);
-      const isKaggle = vcfg.tts && vcfg.tts.provider === 'kaggle';
-      await sendVoiceNote(chatId, audio, isKaggle ? { filename: 'reply.ogg', mime: 'audio/ogg' } : undefined);
-      voiceSent = true;
-      if (placeholderId) {
-        try { await tg('deleteMessage', { chat_id: chatId, message_id: placeholderId }); } catch {}
-      }
+      audio = await synthesizeSpeech(speakable, vcfg.tts, { slug: vcfg.kaggleSlug, dataset: vcfg.kaggleDataset });
     } catch (e) {
       logErr('voice reply failed:', e.message);
+      if (vcfg.tts.provider === 'kaggle' && vcfg.tts.kokoroFallback) {
+        try {
+          const kokoroCfg = {
+            provider: 'kokoro',
+            apiKey: '',
+            apiUrl: '',
+            model: '',
+            voice: vcfg.tts.voice,
+            kokoro: vcfg.tts.kokoro,
+          };
+          audio = await ttsKokoro(speakable, kokoroCfg);
+          viaKokoroFallback = true;
+          log('voice reply: Kaggle TTS failed; used opt-in Kokoro HF Space fallback (text sent to public Space)');
+        } catch (e2) {
+          logErr('Kokoro fallback failed:', e2.message);
+        }
+      }
+    }
+    if (audio) {
+      try {
+        const isKaggle = vcfg.tts.provider === 'kaggle' && !viaKokoroFallback;
+        await sendVoiceNote(chatId, audio, isKaggle ? { filename: 'reply.ogg', mime: 'audio/ogg' } : undefined);
+        voiceSent = true;
+        if (placeholderId) {
+          try { await tg('deleteMessage', { chat_id: chatId, message_id: placeholderId }); } catch {}
+        }
+      } catch (e) {
+        logErr('voice reply send failed:', e.message);
+      }
     }
   }
   if (!voiceSent || truncated || vcfg.replyTextAlso) {
@@ -1001,6 +1060,10 @@ async function stopChat(chatId) {
   return true;
 }
 
+function shouldAutoApprove(cfg = config) {
+  return !!(cfg && cfg.autoApprove === true);
+}
+
 async function runPrompt(chatId, text, opts = {}) {
   const key = String(chatId);
   const cs = chatState(key);
@@ -1064,7 +1127,7 @@ async function runPrompt(chatId, text, opts = {}) {
     }, 4500);
 
     const args = ['run', '--format', 'json'];
-    if (config.autoApprove !== false) args.push('--auto');
+    if (shouldAutoApprove(config)) args.push('--auto');
     if (cs.sessionId) {
       args.push('--session', cs.sessionId);
     } else {
@@ -1536,4 +1599,5 @@ export {
   handleVoiceReply,
   downloadVoiceFile,
   toSpeakable,
+  shouldAutoApprove,
 };

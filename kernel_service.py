@@ -16,8 +16,16 @@ Copied/adapted patterns:
 Prints markers: VOICE_API_URL, VOICE_API_TOKEN, READY=1, MODELS_PREEXISTING,
 KOKORO_MODEL.
 
-CPU-only, private, internet-enabled Kaggle kernel. Models persisted in
-/kaggle/working/voice_models and reused across runs.
+CPU-only, private, internet-enabled Kaggle kernel. Models are reused from
+/kaggle/working/voice_models while the kernel stays alive, or copied from an
+attached Kaggle Dataset under /kaggle/input when present, otherwise downloaded
+per fresh kernel session. Self-exits after IDLE_TIMEOUT_SECONDS of no voice API
+activity (default 1800s).
+
+Privacy note: the Serveo tunnel is a third-party reverse proxy. Serveo
+terminates HTTPS and forwards requests to this kernel, so it can observe
+decrypted API requests (audio, text, headers) and is subject to Serveo's terms
+and privacy policy. This is not end-to-end private transport.
 """
 
 import asyncio
@@ -41,15 +49,44 @@ os.environ.setdefault("CTL2_NUM_THREADS", "2")
 
 API_PORT = 8000
 API_HOST = "127.0.0.1"
-WORK = "/kaggle/working"
+WORK = os.environ.get("KAGGLE_VOICE_WORK", "/kaggle/working")
+INPUT_DIR = os.environ.get("KAGGLE_VOICE_INPUT_DIR", "/kaggle/input")
 MODEL_DIR = os.path.join(WORK, "voice_models")
 KOKORO_DIR = os.path.join(MODEL_DIR, "kokoro")
 WHISPER_DIR = os.path.join(MODEL_DIR, "faster-whisper")
-LOG_DIR = "/tmp/kaggle-voice-logs"
+LOG_DIR = os.environ.get("KAGGLE_VOICE_LOG_DIR", "/tmp/kaggle-voice-logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(WORK, exist_ok=True)
 os.makedirs(KOKORO_DIR, exist_ok=True)
 os.makedirs(WHISPER_DIR, exist_ok=True)
+
+# Pinned pip versions (verify before bumping; avoids upstream release drift).
+PIP_PACKAGES = [
+    "kokoro-onnx==0.7.0",
+    "onnxruntime==1.32.0",
+    "faster-whisper==1.2.1",
+    "fastapi==0.168.5",
+    "uvicorn==0.58.0",
+    "python-multipart==0.0.37",
+    "numpy==2.5.5",
+]
+
+# Serveo publishes this Ed25519 host-key fingerprint:
+# https://serveo.net/docs/ -> SHA256:GnmVK+70U6GqbupoV+gg7LnHHUsW1IjrK0cLqvDJxIk
+# Pin the key instead of disabling host-key verification. If Serveo rotates its
+# key, verify the new fingerprint in its docs before updating this line.
+SERVEO_HOST_KEY = (
+    "serveo.net ssh-ed25519 "
+    "AAAAC3NzaC1lZDI1NTE5AAAAIGX8CMtRKSA58fmA3I6oat6+7Z6VUwGbzYUE5FVrA3g1"
+)
+SERVEO_HOST_KEY_FINGERPRINT = "SHA256:GnmVK+70U6GqbupoV+gg7LnHHUsW1IjrK0cLqvDJxIk"
+
+# Idle self-shutdown (seconds; <=0 disables). Default 30 min.
+IDLE_TIMEOUT_SECONDS = int(
+    os.environ.get("KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS")
+    or os.environ.get("VOICE_IDLE_TIMEOUT_SECONDS")
+    or "1800"
+)
 
 TUNNEL_RE = re.compile(r"https://[a-z0-9-]+\.(?:serveousercontent\.com|serveo\.net)")
 
@@ -118,7 +155,7 @@ def apt_install(packages):
     return r.returncode
 
 
-def pip_install(packages, timeout=900):
+def pip_install(packages=PIP_PACKAGES, timeout=900):
     pkgs = " ".join(packages)
     log(f"[setup] pip install {pkgs}")
     r = run(f"{sys.executable} -m pip install -q --disable-pip-version-check {pkgs}",
@@ -139,6 +176,83 @@ def download_asset(url, out, label):
     except Exception as e:
         log(f"[setup] {label} download failed: {e}")
         return False, None
+
+
+def find_input_file(filename, input_dir=None):
+    root = input_dir or INPUT_DIR
+    if not root or not os.path.isdir(root):
+        return None
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        if filename in filenames:
+            candidate = os.path.join(dirpath, filename)
+            try:
+                if os.path.getsize(candidate) > 0:
+                    return candidate
+            except OSError:
+                pass
+    return None
+
+
+def find_whisper_model_dir(input_dir=None):
+    """Find a faster-whisper CTranslate2 model directory in /kaggle/input."""
+    root = input_dir or INPUT_DIR
+    if not root or not os.path.isdir(root):
+        return None
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        if "model.bin" in filenames and "config.json" in filenames:
+            return dirpath
+    return None
+
+
+def ensure_model_asset(filename, out, label, min_bytes, url_base=RELEASE_BASE):
+    """Reuse working copy, copy from an attached Kaggle Dataset, or download."""
+    if os.path.exists(out) and os.path.getsize(out) > min_bytes:
+        log(f"[setup] {label} reused ({os.path.getsize(out)} bytes)")
+        return True, "working"
+    src = find_input_file(filename)
+    if src:
+        try:
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            shutil.copyfile(src, out)
+            log(f"[setup] {label} copied from dataset {src} ({os.path.getsize(out)} bytes)")
+            return True, "dataset"
+        except Exception as e:
+            log(f"[setup] {label} dataset copy failed: {e}")
+    ok, _ = download_asset(f"{url_base}/{filename}", out, label)
+    return ok, "download"
+
+
+def build_ssh_command(local_port, known_hosts_path):
+    """Build the Serveo SSH command with pinned host-key verification."""
+    return [
+        "ssh", "-T",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "UpdateHostKeys=no",
+        "-o", f"UserKnownHostsFile={known_hosts_path}",
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "HostKeyAlgorithms=ssh-ed25519",
+        "-o", "LogLevel=ERROR",
+        "-o", "ConnectTimeout=15",
+        "-o", "TCPKeepAlive=yes",
+        "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=2",
+        "-o", "ExitOnForwardFailure=yes",
+        "-R", f"80:127.0.0.1:{local_port}",
+        "serveo.net",
+    ]
+
+
+def write_known_hosts(path):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(SERVEO_HOST_KEY + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return path
 
 
 class Tunnel:
@@ -183,19 +297,8 @@ class Tunnel:
         self.logf = logf
         logf.write(f"\n--- start {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
         logf.flush()
-        cmd = [
-            "ssh", "-T",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
-            "-o", "LogLevel=ERROR",
-            "-o", "ConnectTimeout=15",
-            "-o", "TCPKeepAlive=yes",
-            "-o", "ServerAliveInterval=10",
-            "-o", "ServerAliveCountMax=2",
-            "-o", "ExitOnForwardFailure=yes",
-            "-R", f"80:127.0.0.1:{self.local_port}",
-            "serveo.net",
-        ]
+        cmd = build_ssh_command(self.local_port, os.path.join(LOG_DIR, "serveo_known_hosts"))
+        write_known_hosts(os.path.join(LOG_DIR, "serveo_known_hosts"))
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1)
@@ -370,6 +473,17 @@ def _run_tts_job(jid, text, voice, speed, lang, fmt):
                 pass
 
 
+def _idle_expired(last_activity, now, timeout_seconds):
+    if timeout_seconds <= 0 or not last_activity:
+        return False
+    return (now - float(last_activity)) >= timeout_seconds
+
+
+def _has_active_jobs():
+    with jobs_lock:
+        return any(j.get("status") in ("queued", "running") for j in jobs.values())
+
+
 G_STATE = {}
 
 
@@ -385,6 +499,9 @@ def build_app(state):
         expected = f"Bearer {TOKEN}"
         if not constant_time_compare(auth, expected):
             return JSONResponse({"error": "unauthorized"}, status_code=401)
+        # Health checks do not count as voice activity for idle shutdown.
+        if request.url.path != "/health":
+            state["last_activity"] = time.time()
         return await call_next(request)
 
     @app.get("/health")
@@ -514,20 +631,15 @@ async def main():
     apt_install(["espeak-ng", "ffmpeg"])
 
     log("[setup] installing pip packages")
-    pip_install(["kokoro-onnx", "onnxruntime", "faster-whisper",
-                 "fastapi", "uvicorn", "python-multipart", "numpy"])
+    pip_install(PIP_PACKAGES)
 
     models_preexisting = 0
     chosen_model = None
     for model_name, precision in KOKORO_MODELS:
         out = os.path.join(KOKORO_DIR, model_name)
-        if os.path.exists(out) and os.path.getsize(out) > 1_000_000:
+        ok, source = ensure_model_asset(model_name, out, model_name, 1_000_000)
+        if source in ("working", "dataset"):
             models_preexisting += 1
-            if chosen_model is None:
-                chosen_model = model_name
-            log(f"[setup] {model_name} reused ({os.path.getsize(out)} bytes)")
-            continue
-        ok, _ = download_asset(f"{RELEASE_BASE}/{model_name}", out, model_name)
         if ok:
             chosen_model = model_name
             break
@@ -535,11 +647,11 @@ async def main():
         raise RuntimeError("failed to download any kokoro model")
 
     vout = os.path.join(KOKORO_DIR, VOICES_FILE)
-    if os.path.exists(vout) and os.path.getsize(vout) > 100_000:
+    vok, vsource = ensure_model_asset(VOICES_FILE, vout, VOICES_FILE, 100_000)
+    if not vok or not (os.path.exists(vout) and os.path.getsize(vout) > 100_000):
+        raise RuntimeError("failed to obtain kokoro voices file")
+    if vsource in ("working", "dataset"):
         models_preexisting += 1
-        log(f"[setup] {VOICES_FILE} reused ({os.path.getsize(vout)} bytes)")
-    else:
-        download_asset(f"{RELEASE_BASE}/{VOICES_FILE}", vout, VOICES_FILE)
 
     log("[setup] loading kokoro-onnx + faster-whisper")
     from kokoro_onnx import Kokoro
@@ -551,15 +663,22 @@ async def main():
         voices = [DEFAULT_VOICE]
 
     from faster_whisper import WhisperModel
-    whisper = WhisperModel("base", device="cpu", compute_type="int8",
-                           download_root=WHISPER_DIR, cpu_threads=2,
-                           num_workers=1)
+    whisper_model_dir = find_whisper_model_dir()
+    if whisper_model_dir:
+        log(f"[setup] faster-whisper model from dataset: {whisper_model_dir}")
+        whisper = WhisperModel(whisper_model_dir, device="cpu", compute_type="int8",
+                               cpu_threads=2, num_workers=1)
+    else:
+        whisper = WhisperModel("base", device="cpu", compute_type="int8",
+                               download_root=WHISPER_DIR, cpu_threads=2,
+                               num_workers=1)
 
     G_STATE["kokoro"] = kokoro
     G_STATE["whisper"] = whisper
 
     state = {"kokoro": kokoro, "whisper": whisper,
-             "kokoro_model": chosen_model, "voices": voices}
+             "kokoro_model": chosen_model, "voices": voices,
+             "last_activity": time.time()}
     app = build_app(state)
 
     import uvicorn
@@ -591,13 +710,23 @@ async def main():
     asyncio.create_task(supervise_tunnel(tunnel))
 
     while True:
-        await asyncio.sleep(300)
+        await asyncio.sleep(15)
         if api_task.done():
             try:
                 api_task.result()
             except Exception as e:
                 log("[server] uvicorn crashed:", str(e)[:300])
                 api_task = asyncio.create_task(server.serve())
+        if _idle_expired(state.get("last_activity", time.time()), time.time(), IDLE_TIMEOUT_SECONDS) and not _has_active_jobs():
+            idle_for = round(time.time() - state.get("last_activity", time.time()), 1)
+            log(f"IDLE_SHUTDOWN idle_for={idle_for}s timeout={IDLE_TIMEOUT_SECONDS}s")
+            tunnel.stop()
+            server.should_exit = True
+            try:
+                await asyncio.wait_for(api_task, timeout=10)
+            except Exception:
+                pass
+            return
 
 
 if __name__ == "__main__":

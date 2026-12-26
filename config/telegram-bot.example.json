@@ -2,7 +2,7 @@
   "token": "<TELEGRAM_BOT_TOKEN>",
   "allowedChats": [123456789],
   "workdir": "~",
-  "autoApprove": true,
+  "autoApprove": false,
   "model": "",
   "agent": "",
   "voice": {
@@ -10,6 +10,10 @@
     "replyWithVoice": true,
     "maxVoiceChars": 1200,
     "replyTextAlso": false,
+    "kaggle": {
+      "slug": "",
+      "dataset": ""
+    },
     "stt": {
       "provider": "auto",
       "apiKey": "",
@@ -23,6 +27,7 @@
       "apiUrl": "",
       "model": "",
       "voice": "",
+      "kokoroFallback": false,
       "kokoro": {
         "apiUrl": "",
         "lang": "en-us",

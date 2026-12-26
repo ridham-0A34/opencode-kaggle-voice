@@ -16,7 +16,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HOME = os.homedir();
 const TOKEN_FILE = process.env.KAGGLE_ACCESS_TOKEN_FILE || path.join(HOME, '.kaggle/access_token');
-const REMOTE_CONFIG = path.join(HOME, '.kaggle/remote.json');
+const REMOTE_CONFIG = process.env.OPENCODE_KAGGLE_REMOTE_CONFIG || path.join(HOME, '.kaggle/remote.json');
+const VOICE_CONFIG_FILE = process.env.OPENCODE_TELEGRAM_CONFIG || path.join(HOME, '.config/opencode/telegram-bot.json');
 const STATE_DIR = path.join(HOME, '.local/share/opencode-kaggle-voice');
 const SESSION_FILE = process.env.OPENCODE_KAGGLE_VOICE_SESSION || path.join(STATE_DIR, 'session.json');
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -26,10 +27,16 @@ const KERNEL_SRC = process.env.OPENCODE_KAGGLE_VOICE_KERNEL
   || path.join(HOME, '.local/share/opencode-kaggle-voice/kernel_service.py');
 const API = 'https://api.kaggle.com/v1';
 const SVC = 'kernels.KernelsApiService';
-const DEFAULT_SLUG = 'mxffgamer/opencode-voice';
+const DEFAULT_KERNEL_NAME = 'opencode-voice';
 const HEALTH_TIMEOUT_MS = 8000;
+const HEALTH_ATTEMPTS = Math.max(1, Number(process.env.OPENCODE_KAGGLE_VOICE_HEALTH_ATTEMPTS || 3) || 3);
+const HEALTH_RETRY_BASE_MS = Math.max(1, Number(process.env.OPENCODE_KAGGLE_VOICE_HEALTH_RETRY_MS || 500) || 500);
 const STT_TIMEOUT_MS = 300000;
 const TTS_TIMEOUT_MS = 240000;
+const DEAD_KERNEL_STATUSES = new Set([
+  'ERROR', 'FAILED', 'CANCELLED', 'CANCELED', 'COMPLETE', 'COMPLETED',
+  'SUCCEEDED', 'STOPPED', 'KILLED', 'DEAD', 'TERMINATED',
+]);
 
 function readToken() {
   let raw;
@@ -52,8 +59,8 @@ const redact = (s) => {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Single-flight cold-start lock.
-let launchLock = null;
+// Single-flight cold-start / recovery lock.
+let ensureFlight = null;
 
 function loadSession() {
   try { return JSON.parse(fs.readFileSync(SESSION_FILE, 'utf8')); } catch { return null; }
@@ -65,6 +72,78 @@ function saveSession(s) {
 }
 function loadRemoteConfig() {
   try { return JSON.parse(fs.readFileSync(REMOTE_CONFIG, 'utf8')); } catch { return {}; }
+}
+function loadVoiceConfig() {
+  try { return JSON.parse(fs.readFileSync(VOICE_CONFIG_FILE, 'utf8')); } catch { return null; }
+}
+
+function normalizeKernelSlug(raw) {
+  const parts = String(raw || '').trim().replace(/^\/+|\/+$/g, '').split('/').filter(Boolean);
+  if (parts.length < 2) return '';
+  return `${parts[0]}/${parts.slice(1).join('/')}`;
+}
+
+function configuredSlug() {
+  const envRaw = process.env.OPENCODE_KAGGLE_VOICE_SLUG || process.env.KAGGLE_VOICE_SLUG || '';
+  if (String(envRaw).trim()) {
+    const slug = normalizeKernelSlug(envRaw);
+    if (!slug) throw new Error(`Invalid Kaggle kernel slug "${envRaw}" (expected owner/slug).`);
+    return { slug, source: 'env' };
+  }
+  const cfg = loadVoiceConfig();
+  const raw = cfg && cfg.voice && cfg.voice.kaggle && cfg.voice.kaggle.slug;
+  if (raw !== undefined && raw !== null && String(raw).trim()) {
+    const slug = normalizeKernelSlug(raw);
+    if (!slug) throw new Error(`Invalid voice.kaggle.slug "${raw}" in ${VOICE_CONFIG_FILE} (expected owner/slug).`);
+    return { slug, source: 'config' };
+  }
+  return null;
+}
+
+function configuredDataset() {
+  const raw = process.env.OPENCODE_KAGGLE_VOICE_DATASET || process.env.KAGGLE_VOICE_DATASET || '';
+  if (String(raw).trim()) return String(raw).trim().replace(/^\/+|\/+$/g, '');
+  const cfg = loadVoiceConfig();
+  const ref = cfg && cfg.voice && cfg.voice.kaggle && cfg.voice.kaggle.dataset;
+  return String(ref || '').trim().replace(/^\/+|\/+$/g, '');
+}
+
+async function discoverKaggleUsername() {
+  const cached = loadRemoteConfig().username;
+  if (typeof cached === 'string' && cached.trim()) return cached.trim();
+  try {
+    const data = await call('ListKernels', {
+      group: 'KERNELS_LIST_VIEW_TYPE_PROFILE',
+      page: 1,
+      pageSize: 1,
+    });
+    const first = Array.isArray(data.kernels) ? data.kernels[0] : null;
+    const ref = first && (first.ref || (first.ownerSlug && first.slug ? `${first.ownerSlug}/${first.slug}` : ''));
+    if (ref && String(ref).includes('/')) return String(ref).split('/')[0];
+  } catch {}
+  return '';
+}
+
+async function resolveKernelSlug(opts = {}) {
+  const explicitRaw = opts.slug || (opts.flags && opts.flags.slug);
+  if (explicitRaw && explicitRaw !== true) {
+    const slug = normalizeKernelSlug(explicitRaw);
+    if (!slug) throw new Error(`Invalid Kaggle kernel slug "${explicitRaw}" (expected owner/slug).`);
+    return slug;
+  }
+  const configured = configuredSlug();
+  if (configured) return configured.slug;
+  if (opts.allowSession !== false) {
+    const saved = loadSession();
+    const savedSlug = normalizeKernelSlug(saved && saved.slug);
+    if (savedSlug) return savedSlug;
+  }
+  const username = await discoverKaggleUsername();
+  if (username) return `${username}/${DEFAULT_KERNEL_NAME}`;
+  throw new Error(
+    'Cannot determine a Kaggle kernel slug. Pass --slug <owner/slug>, set ' +
+    'OPENCODE_KAGGLE_VOICE_SLUG, or set voice.kaggle.slug in the bot config.'
+  );
 }
 
 async function call(method, body = {}) {
@@ -257,11 +336,40 @@ async function voiceFetch(session, method, apiPath, body, timeoutMs = 60000) {
 }
 
 async function healthCheck(session) {
-  if (!session) return false;
+  if (!session || !session.apiUrl || !session.token) return false;
   try {
     await voiceFetch(session, 'GET', '/health', undefined, HEALTH_TIMEOUT_MS);
     return true;
   } catch { return false; }
+}
+
+async function healthCheckWithRetry(session, opts = {}) {
+  const attempts = Math.max(1, Number(opts.attempts ?? HEALTH_ATTEMPTS) || HEALTH_ATTEMPTS);
+  const baseMs = Math.max(1, Number(opts.baseMs ?? HEALTH_RETRY_BASE_MS) || HEALTH_RETRY_BASE_MS);
+  for (let i = 0; i < attempts; i++) {
+    if (await healthCheck(session)) return true;
+    if (i < attempts - 1) await sleep(baseMs * (2 ** i));
+  }
+  return false;
+}
+
+async function fetchStatusWithRetry(ref, opts = {}) {
+  const attempts = Math.max(1, Number(opts.attempts ?? HEALTH_ATTEMPTS) || HEALTH_ATTEMPTS);
+  const baseMs = Math.max(1, Number(opts.baseMs ?? HEALTH_RETRY_BASE_MS) || HEALTH_RETRY_BASE_MS);
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return { ok: true, data: await getStatus(ref) };
+    } catch (e) {
+      lastErr = e;
+      if (i < attempts - 1) await sleep(baseMs * (2 ** i));
+    }
+  }
+  return { ok: false, error: lastErr };
+}
+
+function isDeadKernelStatus(status) {
+  return DEAD_KERNEL_STATUSES.has(String(status || '').trim().toUpperCase());
 }
 
 async function healthJson(session) {
@@ -310,10 +418,13 @@ async function waitForMarkers(ref, timeoutMs) {
 
 async function cmdStart(opts) {
   const source = fs.readFileSync(KERNEL_SRC, 'utf8');
-  let ref = opts.flags.slug ? String(opts.flags.slug) : DEFAULT_SLUG;
+  const ref = await resolveKernelSlug({ flags: opts.flags, allowSession: true });
   const { slug } = parseRef(ref);
   const timeoutSec = Number(opts.flags.timeout || 43200);
   const title = slug.split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
+  const dataset = (opts.flags.dataset && opts.flags.dataset !== true)
+    ? String(opts.flags.dataset).trim().replace(/^\/+|\/+$/g, '')
+    : configuredDataset();
 
   console.log(`[kaggle-voice] pushing private CPU kernel -> ${ref} (internet enabled)`);
   const body = {
@@ -326,15 +437,25 @@ async function cmdStart(opts) {
     enableGpu: false,
     enableTpu: false,
     enableInternet: true,
-    datasetDataSources: [],
+    datasetDataSources: dataset ? [dataset] : [],
     kernelDataSources: [],
     competitionDataSources: [],
     modelDataSources: [],
     categoryIds: [],
     sessionTimeoutSeconds: timeoutSec,
   };
+  if (dataset) console.log(`[kaggle-voice] dataset source: ${dataset}`);
   const res = await call('SaveKernel', body);
   if (res.error) throw new Error(`SaveKernel error: ${res.error}`);
+  const rejected = [
+    ['invalidDatasetSources', 'dataset'],
+    ['invalidKernelSources', 'kernel'],
+    ['invalidModelSources', 'model'],
+    ['invalidCompetitionSources', 'competition'],
+  ].flatMap(([key, label]) => (Array.isArray(res[key]) ? res[key].map((s) => `${label}: ${s}`) : []));
+  if (rejected.length) {
+    console.error(`[kaggle-voice] SaveKernel rejected source(s): ${rejected.join(', ')}; continuing without them`);
+  }
   console.log(`[kaggle-voice] saved version ${res.versionNumber || '?'}: ${res.url || ref}`);
 
   const waitSec = Number(opts.flags['start-timeout'] || 900);
@@ -469,43 +590,100 @@ async function cmdLogs(opts) {
 
 // ---------- Library exports ----------
 
+async function recoverExistingSession(existing, opts = {}) {
+  const retryOpts = { attempts: opts.healthAttempts, baseMs: opts.retryBaseMs };
+  if (await healthCheckWithRetry(existing, retryOpts)) return { session: existing };
+  // Unhealthy: try refreshing tunnel URL/token markers from the kernel log
+  // (the tunnel supervisor re-emits VOICE_API_URL on reconnect).
+  let synced = null;
+  try { synced = await syncSession(); } catch {}
+  if (synced && (synced.apiUrl !== existing.apiUrl || synced.token !== existing.token)) {
+    if (await healthCheckWithRetry(synced, retryOpts)) return { session: synced };
+  }
+  // Only treat the kernel as dead when Kaggle says so.
+  const st = await fetchStatusWithRetry(existing.slug, retryOpts);
+  if (!st.ok) {
+    const msg = st.error && st.error.message ? st.error.message : 'unknown error';
+    throw new Error(
+      `Voice API unreachable and Kaggle kernel status could not be checked (${redact(msg)}). ` +
+      'Not restarting the kernel automatically; run: kaggle-voice status'
+    );
+  }
+  const status = String((st.data && st.data.status) || '').trim().toUpperCase();
+  if (isDeadKernelStatus(status)) {
+    console.error(`[kaggle-voice] kernel ${existing.slug} is ${status}; relaunching`);
+    return { dead: true, slug: existing.slug, status };
+  }
+  // Kernel is alive/starting but the API is not reachable: resync once more, then give up
+  // without stopping or relaunching the kernel.
+  try {
+    const again = await syncSession();
+    if (again && await healthCheckWithRetry(again, retryOpts)) return { session: again };
+  } catch {}
+  throw new Error(
+    `Kaggle kernel ${existing.slug} reports status=${status || 'unknown'} but the voice API is unreachable. ` +
+    'Not stopping or restarting the kernel; try: kaggle-voice sync, then kaggle-voice status/logs'
+  );
+}
+
+function explicitSlug(opts = {}) {
+  const raw = opts.slug || (opts.flags && opts.flags.slug && opts.flags.slug !== true ? opts.flags.slug : '');
+  if (!raw) return '';
+  const slug = normalizeKernelSlug(raw);
+  if (!slug) throw new Error(`Invalid Kaggle kernel slug "${raw}" (expected owner/slug).`);
+  return slug;
+}
+
+function desiredSlug(opts = {}) {
+  const explicit = explicitSlug(opts);
+  if (explicit) return explicit;
+  const configured = configuredSlug();
+  return configured ? configured.slug : '';
+}
+
+function explicitDataset(opts = {}) {
+  const raw = opts.dataset || (opts.flags && opts.flags.dataset && opts.flags.dataset !== true ? opts.flags.dataset : '');
+  return String(raw || '').trim().replace(/^\/+|\/+$/g, '');
+}
+
 async function ensureVoiceSession(opts = {}) {
-  const onColdStart = opts.onColdStart;
-  const existing = loadSession();
-  // Fast path: quick health check on saved session.
-  if (existing && existing.apiUrl && existing.token) {
+  if (ensureFlight) return ensureFlight;
+  ensureFlight = (async () => {
     try {
-      if (await healthCheck(existing)) return existing;
-    } catch {}
-    // Unhealthy: if kernel still RUNNING, resync markers from logs.
-    try {
-      const st = await getStatus(existing.slug);
-      if (String(st.status || '').toUpperCase() === 'RUNNING') {
-        const synced = await syncSession();
-        if (synced && synced.apiUrl && synced.token && await healthCheck(synced)) return synced;
+      const onColdStart = opts.onColdStart;
+      const wantSlug = desiredSlug(opts);
+      const wantDataset = explicitDataset(opts);
+      let existing = loadSession();
+      // A configured/explicit slug points at a specific kernel: do not silently
+      // keep using a saved session that belongs to a different kernel.
+      if (existing && existing.slug && wantSlug && normalizeKernelSlug(existing.slug) !== wantSlug) {
+        console.error(`[kaggle-voice] saved session is for ${existing.slug}; using configured kernel ${wantSlug}`);
+        existing = null;
       }
-    } catch {}
-    // Still unhealthy: stop & relaunch.
-    try { await cmdStop({ flags: { slug: existing.slug } }); } catch {}
-  }
-  // Cold start path (single-flight).
-  if (!launchLock) {
-    launchLock = (async () => {
-      let session = null;
-      try {
-        if (typeof onColdStart === 'function') {
-          try { await onColdStart(); } catch {}
-        }
-        await cmdStart({ flags: {} });
-        session = loadSession();
-      } finally {
-        launchLock = null;
+      let launchSlug = wantSlug;
+      if (existing && existing.slug) {
+        const rec = await recoverExistingSession(existing, opts);
+        if (rec.session) return rec.session;
+        launchSlug = launchSlug || rec.slug || existing.slug;
+        try { await cmdStop({ flags: { slug: rec.slug || existing.slug } }); } catch {}
       }
-      if (!session || !session.apiUrl || !session.token) throw new Error('Voice session start failed: no session saved.');
+      if (typeof onColdStart === 'function') {
+        try { await onColdStart(); } catch {}
+      }
+      const flags = {};
+      if (launchSlug) flags.slug = launchSlug;
+      if (wantDataset) flags.dataset = wantDataset;
+      await cmdStart({ flags });
+      const session = loadSession();
+      if (!session || !session.apiUrl || !session.token) {
+        throw new Error('Voice session start failed: no session saved.');
+      }
       return session;
-    })();
-  }
-  return await launchLock;
+    } finally {
+      ensureFlight = null;
+    }
+  })();
+  return await ensureFlight;
 }
 
 async function quickFetch(session, path, opts = {}, timeoutMs = 12000) {
@@ -544,8 +722,8 @@ async function pollJob(session, jobId, deadlineMs, intervalMs = 750) {
   throw new Error(`job ${jobId} did not complete before deadline`);
 }
 
-async function voiceStt(buffer, filename, { language, mime, onColdStart } = {}) {
-  let session = await ensureVoiceSession({ onColdStart });
+async function voiceStt(buffer, filename, { language, mime, onColdStart, slug, dataset } = {}) {
+  let session = await ensureVoiceSession({ onColdStart, slug, dataset });
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -581,8 +759,8 @@ async function voiceStt(buffer, filename, { language, mime, onColdStart } = {}) 
   throw lastErr;
 }
 
-async function voiceTts(text, { voice, speed, lang, format, onColdStart } = {}) {
-  let session = await ensureVoiceSession({ onColdStart });
+async function voiceTts(text, { voice, speed, lang, format, onColdStart, slug, dataset } = {}) {
+  let session = await ensureVoiceSession({ onColdStart, slug, dataset });
   const body = JSON.stringify({ text, voice, speed, lang, format: format || 'ogg' });
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -631,9 +809,8 @@ async function resyncOnce(session) {
     const s = await syncSession();
     if (s && s.apiUrl && s.token) return s;
   } catch {}
-  // Force full restart of this session.
-  try { await cmdStop({ flags: { slug: session.slug } }); } catch {}
-  throw new Error('Voice session resync failed; session may be stale.');
+  // Never stop/relaunch a kernel just because a request failed; surface a recoverable error.
+  throw new Error('Voice session resync failed; session may be stale. Not restarting the kernel automatically; run: kaggle-voice sync');
 }
 
 async function voiceHealth() {
@@ -662,15 +839,19 @@ function isVoiceWarm() {
 
 function usage(exitCode = 0) {
   const msg = `Usage:
-  kaggle-voice start [--slug <owner/slug>] [--timeout <seconds>] [--start-timeout <seconds>]
+  kaggle-voice start [--slug <owner/slug>] [--dataset <owner/dataset>] [--timeout <seconds>] [--start-timeout <seconds>]
   kaggle-voice ensure
   kaggle-voice stop
   kaggle-voice status
   kaggle-voice sync
   kaggle-voice logs [--lines <n>]
-  kaggle-voice stt <file> [--language xx]
-  kaggle-voice tts <text> [--out file] [--format ogg|wav|mp3]
-CPU-only private Kaggle kernel serving STT (faster-whisper) + TTS (kokoro-onnx) via Serveo.`;
+  kaggle-voice stt <file> [--slug owner/slug] [--dataset owner/dataset] [--language xx]
+  kaggle-voice tts <text> [--slug owner/slug] [--dataset owner/dataset] [--out file] [--format ogg|wav|mp3]
+CPU-only private Kaggle kernel serving STT (faster-whisper) + TTS (kokoro-onnx) via Serveo.
+
+Kernel slug: --slug, or OPENCODE_KAGGLE_VOICE_SLUG / KAGGLE_VOICE_SLUG,
+voice.kaggle.slug in the bot config, the saved session, or <kaggle-username>/${DEFAULT_KERNEL_NAME}.
+Optional model dataset: --dataset or OPENCODE_KAGGLE_VOICE_DATASET or voice.kaggle.dataset.`;
   (exitCode ? console.error : console.log)(msg);
   process.exit(exitCode);
 }
@@ -694,7 +875,7 @@ async function main() {
   const opts = parseArgs(rest);
   switch (cmd) {
     case 'start': await cmdStart(opts); break;
-    case 'ensure': await ensureVoiceSession({}); console.log('[kaggle-voice] session ensured.'); break;
+    case 'ensure': await ensureVoiceSession({ flags: opts.flags }); console.log('[kaggle-voice] session ensured.'); break;
     case 'stop': await cmdStop(opts); break;
     case 'status': await cmdStatus(); break;
     case 'sync': await cmdSync(); break;
@@ -703,7 +884,11 @@ async function main() {
       const file = opts.positional[0];
       if (!file) usage(2);
       const buf = fs.readFileSync(path.resolve(file));
-      const res = await voiceStt(buf, path.basename(file), { language: opts.flags.language });
+      const res = await voiceStt(buf, path.basename(file), {
+        language: opts.flags.language,
+        slug: opts.flags.slug,
+        dataset: opts.flags.dataset,
+      });
       console.log(res.text);
       break;
     }
@@ -711,7 +896,11 @@ async function main() {
       const text = opts.positional[0];
       if (!text) usage(2);
       const out = opts.flags.out;
-      const res = await voiceTts(text, { format: opts.flags.format });
+      const res = await voiceTts(text, {
+        format: opts.flags.format,
+        slug: opts.flags.slug,
+        dataset: opts.flags.dataset,
+      });
       if (out) {
         fs.writeFileSync(path.resolve(out), res.buffer);
         console.log(`TTS written: ${out} (${res.buffer.length} bytes, ${res.mime})`);
@@ -740,9 +929,12 @@ export {
   isVoiceWarm,
   loadSession,
   saveSession,
+  resolveKernelSlug,
+  normalizeKernelSlug,
+  isDeadKernelStatus,
   TOKEN_FILE,
   STATE_DIR,
   SESSION_FILE,
   KERNEL_SRC,
-  DEFAULT_SLUG,
+  DEFAULT_KERNEL_NAME,
 };

@@ -28,9 +28,16 @@ This package bundles or downloads the following third-party components.
 ## Models / voices download source
 - `thewh1teagle/kokoro-onnx` release `model-files-v1.1` (see kokoro-onnx entry above).
 - faster-whisper `base` model is fetched from Hugging Face (SYSTRAN/faster-whisper) at kernel startup into `/kaggle/working/voice_models/faster-whisper/`.
+- Optionally, an attached Kaggle Dataset (`voice.kaggle.dataset` / `--dataset`) can supply the same model/voices files under `/kaggle/input`; the kernel copies them into its working cache instead of downloading. Only attach datasets you trust.
 
 ## Runtime dependencies (not bundled)
-- `onnxruntime`, `fastapi`, `uvicorn`, `python-multipart`, `numpy` (kernel, installed by pip at startup); `ffmpeg` + `espeak-ng` (kernel, apt-installed at startup). Each carries its own license; not redistributed here.
+- Kernel pip packages are pinned in `kernel_service.py`: `kokoro-onnx==0.7.0`, `onnxruntime==1.32.0`, `faster-whisper==1.2.1`, `fastapi==0.168.5`, `uvicorn==0.58.0`, `python-multipart==0.0.37`, `numpy==2.5.5`; `ffmpeg` + `espeak-ng` are apt-installed at kernel startup. Each carries its own license; not redistributed here.
+- Optional Kokoro HF Space fallback (`pendrokar-kokoro-tts.hf.space`) is an external third-party service, used only when explicitly enabled (`voice.tts.kokoroFallback` / `KOKORO_TTS_FALLBACK`) or when `provider: "kokoro"` is chosen.
+
+## Hosting / tunnel services (not bundled)
+- **Kaggle** hosts the private CPU kernel. Kaggle's Terms of Use and usage limits apply; verify current terms before relying on a tunneled notebook API server.
+- **Serveo** (`serveo.net`) provides the SSH/HTTPS reverse tunnel. Serveo terminates HTTPS and can observe decrypted requests/responses; its terms and privacy policy apply (it logs request URLs). No end-to-end privacy is claimed.
+- **Telegram Bot API** transports messages/voice notes under Telegram's terms.
 
 ## Repository license
 This repository carries no `LICENSE` file; none is invented or assumed here. Third-party components remain under their respective licenses listed above.

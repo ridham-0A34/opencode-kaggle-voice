@@ -37,6 +37,16 @@ process.env.OPENCODE_TELEGRAM_CONFIG = TEST_CONFIG_PATH;
 process.env.OPENCODE_TELEGRAM_STATE_DIR = path.join(TMP_ROOT, 'state');
 process.env.OPENCODE_KAGGLE_VOICE_SESSION = path.join(TMP_ROOT, 'session.json');
 process.env.KAGGLE_ACCESS_TOKEN_FILE = TEST_KAGGLE_TOKEN;
+process.env.OPENCODE_KAGGLE_REMOTE_CONFIG = path.join(TMP_ROOT, 'remote.json');
+process.env.OPENCODE_KAGGLE_VOICE_KERNEL = path.join(ROOT_DIR, 'kernel_service.py');
+process.env.OPENCODE_TELEGRAM_VOICE_HELPER = path.join(ROOT_DIR, 'bin/kaggle-voice.mjs');
+process.env.OPENCODE_TELEGRAM_LAMEJS = path.join(ROOT_DIR, 'skills/telegram-voice/scripts/lamejs.js');
+process.env.OPENCODE_KAGGLE_VOICE_HEALTH_ATTEMPTS = '3';
+process.env.OPENCODE_KAGGLE_VOICE_HEALTH_RETRY_MS = '5';
+delete process.env.OPENCODE_KAGGLE_VOICE_SLUG;
+delete process.env.KAGGLE_VOICE_SLUG;
+delete process.env.OPENCODE_KAGGLE_VOICE_DATASET;
+delete process.env.KAGGLE_VOICE_DATASET;
 
 const {
   resolveVoiceConfig,
@@ -51,7 +61,12 @@ const {
   config,
   runs,
   queues,
+  shouldAutoApprove,
 } = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/opencode-telegram-bot.mjs')).href);
+
+const helper = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/kaggle-voice.mjs')).href);
+const KAGGLE_API_ROOT = 'https://api.kaggle.com/v1';
+const REMOTE_CONFIG_FILE = process.env.OPENCODE_KAGGLE_REMOTE_CONFIG;
 
 const results = [];
 function assert(cond, name, extra = '') {
@@ -116,7 +131,7 @@ const KAGGLE_API_BASE = 'https://serveo.fake/x';
 function writeFakeKaggleSession() {
   fs.mkdirSync(path.dirname(KAGGLE_SESSION_FILE), { recursive: true });
   fs.writeFileSync(KAGGLE_SESSION_FILE, JSON.stringify({
-    slug: 'mxffgamer/opencode-voice',
+    slug: 'testowner/opencode-voice',
     apiUrl: KAGGLE_API_BASE,
     token: 'faketoken',
     startedAt: new Date().toISOString(),
@@ -130,6 +145,18 @@ function removeFakeKaggleSession() {
 const overrides = new Map(); // urlSubstring => {status, json, body, contentType}
 const kaggleJobs = new Map(); // job_id => {status, result} (Kaggle job mock)
 const te = new TextEncoder();
+
+// Helper state for start / resync / stop tests (all mocked; no real Kaggle calls).
+const DEFAULT_KAGGLE_LOG = `[setup] fake\nVOICE_API_URL=${KAGGLE_API_BASE}\nVOICE_API_TOKEN=faketoken\nREADY=1\nMODELS_PREEXISTING=0\nKOKORO_MODEL=kokoro-v1.0.int8.onnx\n`;
+let kaggleLogText = DEFAULT_KAGGLE_LOG;
+let kaggleKernels = [];
+let kaggleStatusHandler = null;
+let kaggleSaveHandler = null;
+let healthHandler = null;
+function writeRemoteConfig(obj) {
+  fs.writeFileSync(REMOTE_CONFIG_FILE, JSON.stringify(obj), { mode: 0o600 });
+}
+writeRemoteConfig({ username: 'testowner' });
 
 // Minimal Kokoro-style WAV fixture: RIFF/WAVE, mono, 24000 Hz, 16-bit PCM.
 function wavFixture() {
@@ -172,6 +199,31 @@ function jsonResp(data, status = 200) {
 globalThis.fetch = async (url, opts = {}) => {
   const u = String(url);
   calls.push({ url: u, method: opts.method || 'GET', headers: opts.headers || {}, body: inspectBody(opts.body) });
+  // Dynamic handlers for helper tests take precedence over static routes.
+  if (healthHandler && u.includes('/health')) {
+    const r = healthHandler(u, opts);
+    if (r) return r;
+  }
+  if (u.includes('GetKernelSessionStatus')) {
+    if (kaggleStatusHandler) {
+      const r = kaggleStatusHandler(u, opts);
+      if (r) return r;
+    }
+    return jsonResp({ status: 'RUNNING' });
+  }
+  if (u.includes('SaveKernel')) {
+    if (kaggleSaveHandler) {
+      const r = kaggleSaveHandler(u, opts);
+      if (r) return r;
+    }
+    return jsonResp({ versionNumber: 1, url: 'https://www.kaggle.com/code/fake' });
+  }
+  if (u.includes('/kernels/logs/stream/')) return new Response('', { status: 404 });
+  if (u.includes('ListKernelSessionOutput')) {
+    return jsonResp({ log: JSON.stringify([{ stream_name: 'stdout', data: kaggleLogText }]) });
+  }
+  if (u.includes('ListKernels')) return jsonResp({ kernels: kaggleKernels });
+  if (u.includes('StopKernel')) return jsonResp({ ok: true });
   for (const [sub, ov] of overrides) {
     if (u.includes(sub)) {
       if (ov.json) return jsonResp(ov.json, ov.status || 200);
@@ -238,7 +290,7 @@ globalThis.fetch = async (url, opts = {}) => {
   return jsonResp({ ok: true, result: {} });
 };
 function clearEnv() {
-  for (const k of ['STT_PROVIDER','STT_API_KEY','STT_API_URL','STT_MODEL','STT_LANGUAGE','TTS_PROVIDER','TTS_API_KEY','TTS_API_URL','TTS_MODEL','TTS_VOICE','OPENAI_API_KEY','GROQ_API_KEY','ELEVENLABS_API_KEY','DEEPGRAM_API_KEY']) {
+  for (const k of ['STT_PROVIDER','STT_API_KEY','STT_API_URL','STT_MODEL','STT_LANGUAGE','TTS_PROVIDER','TTS_API_KEY','TTS_API_URL','TTS_MODEL','TTS_VOICE','OPENAI_API_KEY','GROQ_API_KEY','ELEVENLABS_API_KEY','DEEPGRAM_API_KEY','OPENCODE_KAGGLE_VOICE_SLUG','KAGGLE_VOICE_SLUG','OPENCODE_KAGGLE_VOICE_DATASET','KAGGLE_VOICE_DATASET','KOKORO_TTS_FALLBACK']) {
     delete process.env[k];
   }
 }
@@ -246,6 +298,13 @@ function reset() {
   calls.length = 0;
   overrides.clear();
   clearEnv();
+  removeFakeKaggleSession();
+  kaggleLogText = DEFAULT_KAGGLE_LOG;
+  kaggleKernels = [];
+  kaggleStatusHandler = null;
+  kaggleSaveHandler = null;
+  healthHandler = null;
+  writeRemoteConfig({ username: 'testowner' });
 }
 
 // ---------- Tests ----------
@@ -607,6 +666,214 @@ function reset() {
   assert(!rmBareNoList.ok, '/model bare invalid without model list rejected', rmBareNoList.error || 'accepted');
   const rmFullNoList = resolveModelArg('opencode/hy4-flash-free', null);
   assert(rmFullNoList.ok, '/model full ref accepted when model list unavailable');
+
+  // 34. autoApprove default false + config template safety
+  assert(shouldAutoApprove({}) === false, 'autoApprove defaults to false');
+  assert(shouldAutoApprove({ autoApprove: false }) === false, 'autoApprove false stays false');
+  assert(shouldAutoApprove({ autoApprove: true }) === true, 'autoApprove true is explicit opt-in');
+  const template = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'config/telegram-bot.example.json'), 'utf8'));
+  assert(template.autoApprove === false, 'config template autoApprove false', String(template.autoApprove));
+  assert(template.voice && template.voice.kaggle && template.voice.kaggle.slug === '', 'config template has voice.kaggle.slug');
+  assert(template.voice && template.voice.kaggle && template.voice.kaggle.dataset === '', 'config template has voice.kaggle.dataset');
+  assert(template.voice && template.voice.tts && template.voice.tts.kokoroFallback === false, 'config template kokoroFallback false');
+
+  // 35. voice note shows transcript when autoApprove is false
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const origAuto35 = config.autoApprove;
+  config.autoApprove = false;
+  runs.set(chatId, {});
+  await handleVoiceMessage(chatId, { voice: { file_id: 'fid1', file_size: 1000, mime_type: 'audio/ogg', duration: 10 } });
+  const sm35 = callsContaining('/sendMessage');
+  assert(sm35.some((c) => c.body.raw && c.body.raw.includes('Heard: transcribed: hello world')), 'handleVoiceMessage shows transcript when autoApprove false', sm35.map((c) => c.body.raw).join(' | '));
+  config.autoApprove = origAuto35;
+  runs.delete(chatId);
+  queues.delete(chatId);
+  clearEnv();
+
+  // 36. opt-in Kokoro fallback when Kaggle TTS fails
+  reset();
+  writeFakeKaggleSession();
+  const origTtsProv36 = config.voice.tts.provider;
+  config.voice.tts.provider = 'kaggle';
+  config.voice.tts.kokoroFallback = true;
+  overrides.set(KAGGLE_API_BASE + '/tts', { status: 500, json: { error: 'kaggle tts down' } });
+  await handleVoiceReply(chatId, null, 'Short answer.');
+  const sv36 = callsContaining('/sendVoice');
+  assert(sv36.length === 1, 'Kaggle TTS failure -> Kokoro fallback sends voice note', String(sv36.length));
+  assert(sv36[0] && sv36[0].body.files.some((f) => f.name === 'reply.mp3' && f.type === 'audio/mpeg'), 'Kokoro fallback sends reply.mp3 audio/mpeg', JSON.stringify(sv36[0] && sv36[0].body.files));
+  assert(calls.some((c) => c.url.includes('/gradio_api/call/generate_first') && c.method === 'POST'), 'Kokoro fallback POST called');
+  assert(callsContaining('/sendMessage').length === 0, 'Kokoro fallback sends no text when voice sent', String(callsContaining('/sendMessage').length));
+  config.voice.tts.provider = origTtsProv36;
+  delete config.voice.tts.kokoroFallback;
+  clearEnv();
+
+  // 37. slug resolution: env/config/session/Kaggle username; no hardcoded fallback
+  reset();
+  assert(await helper.resolveKernelSlug({ allowSession: false }) === 'testowner/opencode-voice', 'slug derived from Kaggle username');
+  process.env.OPENCODE_KAGGLE_VOICE_SLUG = 'someone/custom-voice';
+  assert(await helper.resolveKernelSlug({ allowSession: false }) === 'someone/custom-voice', 'slug from OPENCODE_KAGGLE_VOICE_SLUG');
+  delete process.env.OPENCODE_KAGGLE_VOICE_SLUG;
+  process.env.KAGGLE_VOICE_SLUG = 'alias/custom-voice';
+  assert(await helper.resolveKernelSlug({ allowSession: false }) === 'alias/custom-voice', 'slug from KAGGLE_VOICE_SLUG alias');
+  delete process.env.KAGGLE_VOICE_SLUG;
+  process.env.OPENCODE_KAGGLE_VOICE_SLUG = 'not-a-slug';
+  let badSlugErr = '';
+  try { await helper.resolveKernelSlug({ allowSession: false }); } catch (e) { badSlugErr = e.message; }
+  assert(/Invalid Kaggle kernel slug/.test(badSlugErr), 'invalid slug rejected', badSlugErr);
+  delete process.env.OPENCODE_KAGGLE_VOICE_SLUG;
+  writeFakeKaggleSession();
+  fs.writeFileSync(KAGGLE_SESSION_FILE, JSON.stringify({ slug: 'saved/kernel', apiUrl: KAGGLE_API_BASE, token: 'faketoken', startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }), { mode: 0o600 });
+  assert(await helper.resolveKernelSlug() === 'saved/kernel', 'slug falls back to saved session');
+  removeFakeKaggleSession();
+  writeRemoteConfig({});
+  kaggleKernels = [];
+  let noSlugErr = '';
+  try { await helper.resolveKernelSlug({ allowSession: false }); } catch (e) { noSlugErr = e.message; }
+  assert(/Cannot determine a Kaggle kernel slug/.test(noSlugErr) && /--slug/.test(noSlugErr), 'no slug fails with actionable error', noSlugErr);
+  kaggleKernels = [{ ref: 'discovered/opencode-voice' }];
+  assert(await helper.resolveKernelSlug({ allowSession: false }) === 'discovered/opencode-voice', 'slug owner discovered via ListKernels');
+  assert(helper.normalizeKernelSlug('a/b/c') === 'a/b/c', 'normalizeKernelSlug keeps nested slug');
+  assert(helper.normalizeKernelSlug('onlyslug') === '', 'normalizeKernelSlug requires owner');
+  assert(helper.isDeadKernelStatus('ERROR') && helper.isDeadKernelStatus('COMPLETE') && helper.isDeadKernelStatus('CANCELLED'), 'dead kernel status set');
+  assert(!helper.isDeadKernelStatus('RUNNING') && !helper.isDeadKernelStatus('CANCELING'), 'non-dead kernel statuses');
+
+  // 38. cold start uses configured slug + optional dataset, stays CPU-only/private
+  reset();
+  process.env.OPENCODE_KAGGLE_VOICE_SLUG = 'testowner/test-voice';
+  process.env.OPENCODE_KAGGLE_VOICE_DATASET = 'testowner/voice-models';
+  let coldStarted = 0;
+  let savedBody = null;
+  kaggleStatusHandler = () => jsonResp({ status: 'RUNNING' });
+  kaggleSaveHandler = (u, opts) => {
+    savedBody = JSON.parse(opts.body);
+    return jsonResp({ versionNumber: 7, url: 'https://www.kaggle.com/code/testowner/test-voice' });
+  };
+  const coldSession = await helper.ensureVoiceSession({ onColdStart: async () => { coldStarted++; } });
+  assert(coldStarted === 1, 'cold start invokes onColdStart once', String(coldStarted));
+  assert(coldSession && coldSession.slug === 'testowner/test-voice', 'cold start session slug configured', coldSession && coldSession.slug);
+  assert(savedBody && savedBody.slug === 'testowner/test-voice', 'SaveKernel body slug configured', savedBody && savedBody.slug);
+  assert(savedBody && savedBody.enableGpu === false && savedBody.enableTpu === false && savedBody.isPrivate === true && savedBody.enableInternet === true, 'SaveKernel remains private CPU-only internet-enabled');
+  assert(savedBody && Array.isArray(savedBody.datasetDataSources) && savedBody.datasetDataSources[0] === 'testowner/voice-models', 'SaveKernel datasetDataSources includes configured dataset', JSON.stringify(savedBody && savedBody.datasetDataSources));
+
+  // 39. health retries transient failures without relaunching
+  reset();
+  writeFakeKaggleSession();
+  let healthCalls39 = 0;
+  healthHandler = (u) => {
+    if (!u.includes(KAGGLE_API_BASE + '/health')) return null;
+    healthCalls39++;
+    if (healthCalls39 <= 2) return jsonResp({ error: 'warming up' }, 503);
+    return jsonResp({ ok: true, kokoro_loaded: true, whisper_loaded: true });
+  };
+  const s39 = await helper.ensureVoiceSession();
+  assert(s39 && s39.token === 'faketoken', 'health retry succeeds with saved session');
+  assert(healthCalls39 === 3, 'health retried with backoff until healthy', String(healthCalls39));
+  assert(callsContaining('SaveKernel').length === 0 && callsContaining('StopKernel').length === 0, 'transient health failure does not stop/relaunch');
+
+  // 40. stale tunnel URL with RUNNING kernel -> resync from log markers, no relaunch
+  reset();
+  writeFakeKaggleSession();
+  fs.writeFileSync(KAGGLE_SESSION_FILE, JSON.stringify({ slug: 'testowner/test-voice', apiUrl: 'https://stale.fake', token: 'oldtoken', startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }), { mode: 0o600 });
+  healthHandler = (u) => {
+    if (u.includes('stale.fake')) return jsonResp({ error: 'tunnel gone' }, 502);
+    if (u.includes(KAGGLE_API_BASE + '/health')) return jsonResp({ ok: true });
+    return null;
+  };
+  const s40 = await helper.ensureVoiceSession();
+  assert(s40.apiUrl === KAGGLE_API_BASE && s40.token === 'faketoken', 'resync adopts refreshed API URL/token from logs', `${s40.apiUrl} ${s40.token}`);
+  const persisted40 = JSON.parse(fs.readFileSync(KAGGLE_SESSION_FILE, 'utf8'));
+  assert(persisted40.apiUrl === KAGGLE_API_BASE && persisted40.token === 'faketoken', 'resynced session persisted');
+  assert(callsContaining('SaveKernel').length === 0 && callsContaining('StopKernel').length === 0, 'resync path does not stop/relaunch kernel');
+
+  // 41. RUNNING kernel + unreachable API -> clear error, no destructive stop/relaunch
+  reset();
+  writeFakeKaggleSession();
+  healthHandler = (u) => u.includes('/health') ? jsonResp({ error: 'not ready' }, 503) : null;
+  kaggleStatusHandler = () => jsonResp({ status: 'RUNNING' });
+  let err41 = '';
+  try { await helper.ensureVoiceSession(); } catch (e) { err41 = e.message; }
+  assert(/reports status=RUNNING but the voice API is unreachable/.test(err41), 'RUNNING unhealthy throws non-destructive error', err41);
+  assert(callsContaining('SaveKernel').length === 0 && callsContaining('StopKernel').length === 0, 'RUNNING unhealthy does not stop/relaunch');
+  assert(fs.existsSync(KAGGLE_SESSION_FILE), 'RUNNING unhealthy preserves saved session');
+
+  // 42. status lookup failure -> no relaunch
+  reset();
+  writeFakeKaggleSession();
+  healthHandler = (u) => u.includes('/health') ? jsonResp({ error: 'down' }, 503) : null;
+  kaggleStatusHandler = () => jsonResp({ error: 'temporary' }, 500);
+  let err42 = '';
+  try { await helper.ensureVoiceSession(); } catch (e) { err42 = e.message; }
+  assert(/status could not be checked/.test(err42), 'status lookup failure throws clear error', err42);
+  assert(callsContaining('SaveKernel').length === 0 && callsContaining('StopKernel').length === 0, 'status lookup failure does not stop/relaunch');
+
+  // 43. terminal/dead kernel status -> relaunch with saved slug
+  reset();
+  writeFakeKaggleSession();
+  fs.writeFileSync(KAGGLE_SESSION_FILE, JSON.stringify({ slug: 'testowner/old-voice', apiUrl: 'https://dead.fake', token: 'oldtoken', startedAt: new Date().toISOString(), updatedAt: new Date().toISOString() }), { mode: 0o600 });
+  kaggleLogText = 'VOICE_API_URL=https://dead.fake\nVOICE_API_TOKEN=oldtoken\nREADY=1\n';
+  healthHandler = (u) => {
+    if (u.includes('dead.fake')) return jsonResp({ error: 'dead' }, 502);
+    if (u.includes(KAGGLE_API_BASE + '/health')) return jsonResp({ ok: true });
+    return null;
+  };
+  let wasSaved43 = false;
+  let savedBody43 = null;
+  kaggleStatusHandler = () => jsonResp({ status: wasSaved43 ? 'RUNNING' : 'COMPLETE' });
+  kaggleSaveHandler = (u, opts) => {
+    wasSaved43 = true;
+    savedBody43 = JSON.parse(opts.body);
+    kaggleLogText = DEFAULT_KAGGLE_LOG;
+    return jsonResp({ versionNumber: 2 });
+  };
+  const s43 = await helper.ensureVoiceSession({ onColdStart: async () => {} });
+  assert(s43 && s43.slug === 'testowner/old-voice' && s43.token === 'faketoken', 'dead kernel relaunches with saved slug and new session', s43 && `${s43.slug} ${s43.token}`);
+  assert(savedBody43 && savedBody43.slug === 'testowner/old-voice', 'relaunch SaveKernel uses saved slug', savedBody43 && savedBody43.slug);
+  assert(callsContaining('SaveKernel').length === 1, 'dead kernel relaunch SaveKernel once', String(callsContaining('SaveKernel').length));
+  assert(callsContaining('StopKernel').length >= 1, 'dead kernel clears/stops old kernel before relaunch');
+
+  // 44. explicit/configured slug overrides a saved session for a different kernel
+  reset();
+  writeFakeKaggleSession();
+  let savedBody44 = null;
+  kaggleSaveHandler = (u, opts) => {
+    savedBody44 = JSON.parse(opts.body);
+    return jsonResp({ versionNumber: 4 });
+  };
+  const s44 = await helper.ensureVoiceSession({ slug: 'someone/new-voice' });
+  assert(s44 && s44.slug === 'someone/new-voice', 'explicit slug replaces saved session slug', s44 && s44.slug);
+  assert(savedBody44 && savedBody44.slug === 'someone/new-voice', 'SaveKernel uses explicit slug over saved session', savedBody44 && savedBody44.slug);
+  assert(callsContaining('StopKernel').length === 0, 'changing slug does not stop previous kernel');
+
+  // 45. bot passes voice.kaggle slug/dataset through to helper cold start
+  reset();
+  const origKaggleCfg45 = config.voice.kaggle;
+  const origSttProv45 = config.voice.stt.provider;
+  const origTtsProv45 = config.voice.tts.provider;
+  config.voice.kaggle = { slug: 'botowner/bot-voice', dataset: 'botowner/bot-models' };
+  config.voice.stt.provider = 'kaggle';
+  config.voice.tts.provider = 'kaggle';
+  let savedBody45 = null;
+  kaggleSaveHandler = (u, opts) => {
+    savedBody45 = JSON.parse(opts.body);
+    return jsonResp({ versionNumber: 5 });
+  };
+  const vcfg45 = resolveVoiceConfig();
+  assert(vcfg45.kaggleSlug === 'botowner/bot-voice', 'resolveVoiceConfig exposes kaggleSlug', vcfg45.kaggleSlug);
+  assert(vcfg45.kaggleDataset === 'botowner/bot-models', 'resolveVoiceConfig exposes kaggleDataset', vcfg45.kaggleDataset);
+  const text45 = await transcribeVoiceBuffer(oggBytes, 'audio/ogg', vcfg45);
+  assert(text45 === 'transcribed: hello world', 'bot STT kaggle cold start returns transcript', text45);
+  assert(savedBody45 && savedBody45.slug === 'botowner/bot-voice', 'bot STT passes configured slug to SaveKernel', savedBody45 && savedBody45.slug);
+  assert(savedBody45 && savedBody45.datasetDataSources[0] === 'botowner/bot-models', 'bot STT passes configured dataset to SaveKernel', JSON.stringify(savedBody45 && savedBody45.datasetDataSources));
+  removeFakeKaggleSession();
+  savedBody45 = null;
+  const tts45 = await synthesizeSpeech('hello bot', vcfg45.tts, { slug: vcfg45.kaggleSlug, dataset: vcfg45.kaggleDataset });
+  assert(Buffer.isBuffer(tts45) && tts45.length > 0, 'bot TTS kaggle cold start returns audio', String(tts45 && tts45.length));
+  assert(savedBody45 && savedBody45.slug === 'botowner/bot-voice', 'bot TTS passes configured slug to SaveKernel', savedBody45 && savedBody45.slug);
+  assert(savedBody45 && savedBody45.datasetDataSources[0] === 'botowner/bot-models', 'bot TTS passes configured dataset to SaveKernel', JSON.stringify(savedBody45 && savedBody45.datasetDataSources));
+  if (origKaggleCfg45 === undefined) delete config.voice.kaggle; else config.voice.kaggle = origKaggleCfg45;
+  config.voice.stt.provider = origSttProv45;
+  config.voice.tts.provider = origTtsProv45;
 
   // ---------- report ----------
   let pass = 0, fail = 0;
