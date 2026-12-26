@@ -6,6 +6,7 @@ FastAPI endpoint tests are skipped automatically if FastAPI/TestClient is not
 installed in the current Python environment.
 """
 import base64
+import importlib
 import os
 import shutil
 import sys
@@ -82,6 +83,31 @@ class KernelHelpersTest(unittest.TestCase):
         self.assertTrue(ks._idle_expired(now - 31, now, 30))
         self.assertFalse(ks._idle_expired(now - 999, now, 0))
         self.assertFalse(ks._idle_expired(0, now, 30))
+
+    def test_kokoro_model_preference_fp32_first(self):
+        # Benchmark showed fp32 is measurably fastest on Kaggle CPU; it is
+        # tried first, with int8/fp16 as fallback.
+        self.assertEqual(ks.KOKORO_MODELS[0][0], "kokoro-v1.0.onnx")
+        self.assertEqual(ks.KOKORO_MODELS[0][1], "fp32")
+        names = [m[0] for m in ks.KOKORO_MODELS]
+        self.assertIn("kokoro-v1.0.int8.onnx", names)
+        self.assertIn("kokoro-v1.0.fp16.onnx", names)
+        self.assertIsNone(ks.SELECTED_KOKORO_MODEL)
+
+    def test_tts_threads_env_override(self):
+        # Default thread count is 2.
+        self.assertEqual(ks.TTS_THREADS, 2)
+        # KAGGLE_VOICE_TTS_THREADS overrides the knob at import/reload time.
+        # (OMP_NUM_THREADS uses setdefault, so a pre-set value is respected;
+        # on a fresh process with KAGGLE_VOICE_TTS_THREADS set, OMP follows.)
+        os.environ["KAGGLE_VOICE_TTS_THREADS"] = "3"
+        try:
+            importlib.reload(ks)
+            self.assertEqual(ks.TTS_THREADS, 3)
+        finally:
+            del os.environ["KAGGLE_VOICE_TTS_THREADS"]
+            importlib.reload(ks)
+            self.assertEqual(ks.TTS_THREADS, 2)
 
     def test_job_lifecycle(self):
         jid = ks._job_create()
@@ -194,6 +220,26 @@ class KernelAppTest(unittest.TestCase):
         r = self.client.get("/jobs/does-not-exist", headers=self.auth)
         self.assertEqual(r.status_code, 404)
         self.assertGreaterEqual(self.state["last_activity"], before)
+
+    def test_health_includes_voices_array(self):
+        self.state["voices"] = ["af_alloy", "af_heart", "af_jessica"]
+        self.state["kokoro_model"] = "kokoro-v1.0.onnx"
+        app = ks.build_app(self.state)
+        client = TestClient(app)
+        r = client.get("/health", headers=self.auth)
+        self.assertEqual(r.status_code, 200)
+        j = r.json()
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["tts_model"], "kokoro-v1.0.onnx")
+        self.assertIsInstance(j["voices"], list)
+        self.assertEqual(j["voices"], ["af_alloy", "af_heart", "af_jessica"])
+        self.assertEqual(j["voices_count"], 3)
+        self.assertIn("tts_threads", j)
+        self.assertIsInstance(j["tts_threads"], int)
+        # Existing fields preserved.
+        self.assertEqual(j["stt_model"], "faster-whisper-base")
+        self.assertEqual(j["models_dir"], ks.MODEL_DIR)
+        self.assertTrue(j["kokoro_loaded"] is None or j["kokoro_loaded"] is False)
 
     def test_tts_validation(self):
         r = self.client.post("/tts", headers=self.auth, json={})

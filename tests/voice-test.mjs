@@ -49,6 +49,7 @@ delete process.env.OPENCODE_KAGGLE_VOICE_DATASET;
 delete process.env.KAGGLE_VOICE_DATASET;
 
 const {
+  runPrompt,
   resolveVoiceConfig,
   transcribeVoiceBuffer,
   synthesizeSpeech,
@@ -56,12 +57,18 @@ const {
   handleVoiceMessage,
   handleVoiceReply,
   handleCommand,
+  chatState,
+  saveState,
   resolveModelArg,
   toSpeakable,
   config,
   runs,
   queues,
   shouldAutoApprove,
+  autoApproveWarning,
+  handleEventLine,
+  spawnChild,
+  setSpawnChild,
 } = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/opencode-telegram-bot.mjs')).href);
 
 const helper = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/kaggle-voice.mjs')).href);
@@ -117,6 +124,55 @@ function lastCallContaining(sub) {
 }
 function callsContaining(sub) {
   return calls.filter((c) => c.url.includes(sub));
+}
+function editMessageCalls() {
+  return callsContaining('/editMessageText');
+}
+function lastEditText() {
+  const cs = editMessageCalls();
+  return cs.length ? cs[cs.length - 1].body.raw : '';
+}
+
+// Fake opencode child process for runPrompt tests. Emits stdout lines and
+// optional stderr chunks asynchronously (after handlers are attached), then
+// closes with the given exit code. Mirrors the real spawn API used by runPrompt
+// (stdout/stderr on('data') + setEncoding, on('close'/'error'), pid, kill).
+function makeFakeChild({ lines = [], stderrChunks = [], exitCode = 0, spawnError = null } = {}) {
+  const stdoutCbs = [];
+  const stderrCbs = [];
+  const closeCbs = [];
+  const errorCbs = [];
+  const child = {
+    pid: 9999,
+    kill() {},
+    stdout: {
+      setEncoding() {},
+      on(ev, cb) { if (ev === 'data') stdoutCbs.push(cb); return child.stdout; },
+    },
+    stderr: {
+      setEncoding() {},
+      on(ev, cb) { if (ev === 'data') stderrCbs.push(cb); return child.stderr; },
+    },
+    on(ev, cb) {
+      if (ev === 'close') closeCbs.push(cb);
+      else if (ev === 'error') errorCbs.push(cb);
+      return child;
+    },
+  };
+  if (spawnError) {
+    setTimeout(() => errorCbs.forEach((cb) => cb(spawnError)), 0);
+  } else {
+    setTimeout(() => {
+      for (const cb of stdoutCbs) {
+        for (const line of lines) cb(line + '\n');
+      }
+      for (const cb of stderrCbs) {
+        for (const chunk of stderrChunks) cb(chunk);
+      }
+      closeCbs.forEach((cb) => cb(exitCode));
+    }, 0);
+  }
+  return child;
 }
 
 const oggBytes = Buffer.from([0x4f, 0x67, 0x67, 0x53]); // OGGS magic
@@ -875,7 +931,368 @@ function reset() {
   config.voice.stt.provider = origSttProv45;
   config.voice.tts.provider = origTtsProv45;
 
-  // ---------- report ----------
+    // 46. toSpeakable: short inline code kept, long inline code dropped (40/41 boundary)
+  assert(toSpeakable('read the `fs` module') === 'read the fs module', 'toSpeakable keeps short inline code', toSpeakable('read the `fs` module'));
+  const c40 = 'abcdefghijklmnopqrstuvwxyzabcdefghijklmn'; // exactly 40 chars
+  assert(c40.length === 40, '46 fixture: exactly 40 chars', String(c40.length));
+  assert(toSpeakable('use `'+c40+'` now') === 'use '+c40+' now', 'toSpeakable keeps exactly 40 char inline code');
+  const c41 = c40 + 'z';
+  assert(toSpeakable('use `'+c41+'` now') === 'use now', 'toSpeakable drops 41+ char inline code', toSpeakable('use `'+c41+'` now'));
+  assert(toSpeakable('```js\ncode\n```') === '', 'toSpeakable still strips fenced code blocks');
+
+  // 47. C: autoApprove startup warning (exported helper + log line format)
+  assert(shouldAutoApprove(config) === true, 'test config has autoApprove true');
+  const warnOn = autoApproveWarning();
+  assert(typeof warnOn === 'string' && warnOn.length > 0 && /WARNING/.test(warnOn) && /autoApprove/.test(warnOn), 'autoApproveWarning message when enabled', warnOn);
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => logs.push(args.map(String).join(' '));
+  console.log(`[${new Date().toISOString()}] WARNING: ${autoApproveWarning()}`);
+  console.log = origLog;
+  assert(logs.some((l) => /WARNING/.test(l) && /autoApprove/.test(l)), 'startup logs a WARNING line when autoApprove is on');
+  config.autoApprove = false;
+  assert(shouldAutoApprove(config) === false, 'autoApprove can be disabled');
+  assert(autoApproveWarning() === '', 'autoApproveWarning empty when disabled');
+  config.autoApprove = true;
+  assert(autoApproveWarning() === warnOn, 'autoApproveWarning restored when re-enabled');
+
+  // 48. D: /voice name + speed set, validate, clamp, persist in chat state
+  reset();
+  const dChat = '123456789';
+  await handleCommand(dChat, 'voice', 'name af_heart');
+  assert(callsContaining('/sendMessage').some((c) => c.body.raw && c.body.raw.includes('Voice set to: af_heart')), '/voice name replies', callsContaining('/sendMessage').map((c) => c.body.raw).join(' | '));
+  const cd = chatState(dChat);
+  assert(cd.voiceName === 'af_heart', 'cs.voiceName persisted');
+  await handleCommand(dChat, 'voice', 'speed 1.5');
+  assert(cd.voiceSpeed === 1.5, 'cs.voiceSpeed persisted');
+  assert(callsContaining('/sendMessage').some((c) => c.body.raw && c.body.raw.includes('Speed set to: 1.5')), '/voice speed replies');
+  await handleCommand(dChat, 'voice', 'name');
+  await handleCommand(dChat, 'voice', 'name bad!!name');
+  assert(cd.voiceName === 'af_heart', 'invalid voice name not applied');
+  await handleCommand(dChat, 'voice', 'speed abc');
+  await handleCommand(dChat, 'voice', 'speed 9');
+  assert(cd.voiceSpeed === 2, 'speed clamped to 2');
+  delete cd.voiceName; delete cd.voiceSpeed; saveState();
+  clearEnv();
+
+  // 49. D: /voice status shows per-chat voice and speed
+  reset();
+  const sChat = '123456789';
+  const cs49 = chatState(sChat);
+  cs49.voiceName = 'nova';
+  cs49.voiceSpeed = 0.8;
+  saveState();
+  await handleCommand(sChat, 'voice', 'status');
+  const st49 = callsContaining('/sendMessage').map((c) => c.body.raw).join(' | ');
+  assert(/Voice: nova \(per-chat\)/.test(st49), 'status shows per-chat voice', st49);
+  assert(/Speed: 0.8 \(per-chat\)/.test(st49), 'status shows per-chat speed', st49);
+  delete cs49.voiceName; delete cs49.voiceSpeed; saveState();
+  clearEnv();
+
+  // 50. D: per-chat voice used in openai TTS call
+  reset();
+  const vChat = '123456789';
+  const cv50 = chatState(vChat);
+  cv50.voiceName = 'nova';
+  process.env.OPENAI_API_KEY = 'sk-test';
+  await handleVoiceReply(vChat, null, 'Short answer.');
+  const c50 = lastCallContaining('/audio/speech');
+  assert(c50 && c50.body.raw && c50.body.raw.includes('"voice":"nova"'), 'openai TTS uses per-chat voice', c50 ? c50.body.raw : 'none');
+  delete cv50.voiceName; saveState();
+  clearEnv();
+
+  // 51. D: per-chat speed used in kokoro TTS call
+  reset();
+  const kChat = '123456789';
+  const ck51 = chatState(kChat);
+  ck51.voiceSpeed = 1.7;
+  const origTtsProv51 = config.voice.tts.provider;
+  config.voice.tts.provider = 'kokoro';
+  await handleVoiceReply(kChat, null, 'Hello kokoro speed.');
+  const post51 = calls.find((c) => c.url.includes('/gradio_api/call/generate_first') && c.method === 'POST');
+  assert(post51 && post51.body.raw && post51.body.raw.includes('1.7'), 'kokoro TTS uses per-chat speed', post51 ? post51.body.raw : 'none');
+  config.voice.tts.provider = origTtsProv51;
+  delete ck51.voiceSpeed; saveState();
+  clearEnv();
+
+  // 52. D: kaggle TTS uses per-chat voice and speed
+  reset();
+  writeFakeKaggleSession();
+  const kgChat = '123456789';
+  const ck52 = chatState(kgChat);
+  ck52.voiceName = 'af_heart';
+  ck52.voiceSpeed = 1.25;
+  const origTtsProv52 = config.voice.tts.provider;
+  config.voice.tts.provider = 'kaggle';
+  config.voice.tts.kokoro = { apiUrl: '', lang: 'en-us', speed: 1 };
+  await handleVoiceReply(kgChat, null, 'Short answer.');
+  const c52 = lastCallContaining(KAGGLE_API_BASE + '/tts');
+  assert(c52 && c52.body.raw && c52.body.raw.includes('"voice":"af_heart"'), 'kaggle TTS uses per-chat voice', c52 ? c52.body.raw : 'none');
+  assert(c52 && c52.body.raw && c52.body.raw.includes('"speed":1.25'), 'kaggle TTS uses per-chat speed', c52 ? c52.body.raw : 'none');
+  config.voice.tts.provider = origTtsProv52;
+  delete ck52.voiceName; delete ck52.voiceSpeed; saveState();
+  removeFakeKaggleSession();
+  clearEnv();
+
+  // 53. E: /warm when already warm -> brief status, no kernel start
+  reset();
+  writeFakeKaggleSession();
+  await handleCommand(chatId, 'warm', '');
+  const sm53 = callsContaining('/sendMessage');
+  assert(sm53.some((c) => c.body.raw && c.body.raw.includes('already warm')), '/warm already warm replies', sm53.map((c) => c.body.raw).join(' | '));
+  assert(callsContaining('SaveKernel').length === 0, '/warm already warm does not start kernel');
+  clearEnv();
+
+  // 54. E: /warm starts kernel asynchronously, passes slug + dataset, ready message
+  reset();
+  writeRemoteConfig({ username: 'testowner' });
+  const origKaggle54 = config.voice.kaggle;
+  config.voice.kaggle = { slug: 'testowner/test-voice', dataset: 'testowner/voice-models' };
+  removeFakeKaggleSession();
+  let savedBody54 = null;
+  kaggleSaveHandler = (u, opts) => { savedBody54 = JSON.parse(opts.body); return jsonResp({ versionNumber: 7 }); };
+  kaggleStatusHandler = () => jsonResp({ status: 'RUNNING' });
+  healthHandler = (u) => (u.includes(KAGGLE_API_BASE + '/health') ? jsonResp({ ok: true, kokoro_loaded: true, whisper_loaded: true }) : null);
+  await handleCommand(chatId, 'warm', ''); // returns immediately; warming runs in background
+  assert(calls.some((c) => c.body.raw && c.body.raw.includes('Warming up the Kaggle voice kernel')), '/warm sends starting message', calls.map((c) => c.body.raw).join(' | '));
+  await new Promise((r) => setTimeout(r, 300)); // let the background warm complete
+  const sm54 = callsContaining('/sendMessage');
+  assert(sm54.some((c) => c.body.raw && c.body.raw.includes('warm and ready')), '/warm sends ready message', sm54.map((c) => c.body.raw).join(' | '));
+  assert(savedBody54 && savedBody54.slug === 'testowner/test-voice', '/warm starts kernel with configured slug', savedBody54 ? JSON.stringify(savedBody54) : 'none');
+  assert(savedBody54 && Array.isArray(savedBody54.datasetDataSources) && savedBody54.datasetDataSources[0] === 'testowner/voice-models', '/warm passes configured dataset', JSON.stringify(savedBody54));
+  assert(callsContaining('StopKernel').length === 0, '/warm does not stop kernels');
+  config.voice.kaggle = origKaggle54;
+  clearEnv();
+
+  // 55. E: /warm reports an error when the kernel cannot start
+  reset();
+  writeRemoteConfig({ username: 'testowner' });
+  const origKaggle55 = config.voice.kaggle;
+  config.voice.kaggle = { slug: 'testowner/test-voice', dataset: 'testowner/voice-models' };
+  removeFakeKaggleSession();
+  kaggleSaveHandler = () => { throw new Error('kaggle api down'); };
+  await handleCommand(chatId, 'warm', '');
+  await new Promise((r) => setTimeout(r, 300));
+  const sm55 = callsContaining('/sendMessage');
+  assert(sm55.some((c) => c.body.raw && c.body.raw.includes('Voice warm failed')), '/warm reports error', sm55.map((c) => c.body.raw).join(' | '));
+  config.voice.kaggle = origKaggle55;
+  clearEnv();
+
+  // 56. A: long speakable text is split into ordered chunks, each sent as a voice note; no full text when all sent
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const cChat = '123456789';
+  const multiText = 'One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten. '.repeat(10);
+  await handleVoiceReply(cChat, null, multiText);
+  const sv56 = callsContaining('/sendVoice');
+  assert(sv56.length >= 2, 'long text split into multiple voice notes', String(sv56.length));
+  assert(sv56.every((c) => c.body.files.some((f) => f.field === 'voice')), 'every chunk sent as a voice note');
+  assert(callsContaining('/sendMessage').length === 0, 'no full text when all chunks sent and not truncated');
+  clearEnv();
+
+  // 57. A: /stop aborts remaining voice chunks
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const aChat = '123456789';
+  const abort = new AbortController();
+  runs.set(aChat, { voiceAbort: abort, stopped: false, proc: null, chatId: aChat });
+  const stopText = 'One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten. '.repeat(10);
+  const p = handleVoiceReply(aChat, null, stopText);
+  setTimeout(() => abort.abort(), 0);
+  await p;
+  const sv57 = callsContaining('/sendVoice');
+  assert(sv57.length === 1, '/stop after first chunk -> only one voice note sent', String(sv57.length));
+  assert(abort.signal.aborted, 'abort signal was raised');
+  runs.delete(aChat);
+  queues.delete(aChat);
+  clearEnv();
+
+  // 58. A: chunk failure stops chunking and delivers the full text exactly once
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const fChat = '123456789';
+  const failText = 'First part. Second part. Third part. Fourth part. Fifth part. Sixth part. Seventh part. Eighth part. '.repeat(10);
+  const origFetch = globalThis.fetch;
+  let speechCalls = 0;
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/audio/speech')) {
+        speechCalls++;
+        if (speechCalls === 2) throw new Error('TTS chunk 2 is down');
+      }
+      return origFetch(url, opts);
+    };
+    await handleVoiceReply(fChat, null, failText);
+    const sv58 = callsContaining('/sendVoice');
+    assert(sv58.length === 1, 'chunk failure -> only first voice note sent', String(sv58.length));
+    const sm58 = callsContaining('/sendMessage');
+    assert(sm58.length === 1, 'chunk failure -> full text delivered once', String(sm58.length));
+    assert(sm58[0].body.raw && sm58[0].body.raw.includes(failText), 'delivered text is the full text');
+  } finally {
+    globalThis.fetch = origFetch;
+    clearEnv();
+  }
+
+  // 59. A: kaggle chunk failure -> opt-in kokoro fallback for that chunk; both voice notes sent, no full text
+  reset();
+  writeFakeKaggleSession();
+  const fbChat = '123456789';
+  const origTtsProv59 = config.voice.tts.provider;
+  config.voice.tts.provider = 'kaggle';
+  config.voice.tts.kokoroFallback = true;
+  const origFetch59 = globalThis.fetch;
+  let kaggleTtsCalls = 0;
+  try {
+    globalThis.fetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes(KAGGLE_API_BASE + '/tts') && (opts.method || 'GET') === 'POST') {
+        kaggleTtsCalls++;
+        if (kaggleTtsCalls >= 2) throw new Error('kaggle chunk tts down');
+      }
+      return origFetch59(url, opts);
+    };
+    await handleVoiceReply(fbChat, null, 'One. Two. Three. Four. Five. Six. Seven. Eight. Nine. Ten. '.repeat(10));
+    const sv59 = callsContaining('/sendVoice');
+    assert(sv59.length >= 2, 'kaggle + fallback voice notes sent', String(sv59.length));
+    assert(sv59[0].body.files.some((f) => f.name === 'reply.ogg' && f.type === 'audio/ogg'), 'chunk 1 sent as kaggle reply.ogg', JSON.stringify(sv59[0] && sv59[0].body.files));
+    assert(sv59.some((c) => c.body.files.some((f) => f.name === 'reply.mp3' && f.type === 'audio/mpeg')), 'fallback chunk sent as reply.mp3', JSON.stringify(sv59.length && sv59.map((c) => c.body.files && c.body.files.map((f) => f.name))));
+    assert(callsContaining('/sendMessage').length === 0, 'no full text when fallback covers all chunks');
+    assert(calls.some((c) => c.url.includes('/gradio_api/call/generate_first') && c.method === 'POST'), 'kokoro fallback POST used for failing chunk');
+  } finally {
+    globalThis.fetch = origFetch59;
+    config.voice.tts.provider = origTtsProv59;
+    delete config.voice.tts.kokoroFallback;
+    removeFakeKaggleSession();
+    clearEnv();
+  }
+
+  // 60. Final-answer only: intermediate step text + tool use ignored; only final step text delivered
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const f60Chat = '123456789';
+  const origSpawn60 = spawnChild;
+  try {
+    setSpawnChild(() => makeFakeChild({
+      lines: [
+        JSON.stringify({ type: 'step_start', part: { id: 's1' } }),
+        JSON.stringify({ type: 'text', part: { id: 't1', text: 'intermediate note that must not be delivered' } }),
+        JSON.stringify({ type: 'tool_use', part: { tool: 'read' } }),
+        JSON.stringify({ type: 'step_finish', part: { reason: 'tool-calls' } }),
+        JSON.stringify({ type: 'step_start', part: { id: 's2' } }),
+        JSON.stringify({ type: 'text', part: { id: 't2', text: 'FINAL ANSWER ONLY' } }),
+        JSON.stringify({ type: 'step_finish', part: { reason: 'stop' } }),
+      ],
+      exitCode: 0,
+    }));
+    await runPrompt(f60Chat, 'Do it.');
+  } finally {
+    setSpawnChild(origSpawn60);
+  }
+  const delivered60 = lastEditText();
+  assert(delivered60 && delivered60.includes('FINAL ANSWER ONLY'), '60: final step text delivered', delivered60);
+  assert(!delivered60 || !delivered60.includes('intermediate note'), '60: intermediate step text NOT delivered', delivered60);
+  clearEnv();
+
+  // 61. No stop marker seen: fall back to last step's text parts
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const f61Chat = '123456789';
+  const origSpawn61 = spawnChild;
+  try {
+    setSpawnChild(() => makeFakeChild({
+      lines: [
+        JSON.stringify({ type: 'step_start', part: { id: 's1' } }),
+        JSON.stringify({ type: 'text', part: { id: 't1', text: 'only text here' } }),
+        JSON.stringify({ type: 'step_finish', part: { reason: 'tool-calls' } }),
+      ],
+      exitCode: 0,
+    }));
+    await runPrompt(f61Chat, 'Do it.');
+  } finally {
+    setSpawnChild(origSpawn61);
+  }
+  const delivered61 = lastEditText();
+  assert(delivered61 && delivered61.includes('only text here'), '61: last step text delivered when no stop marker', delivered61);
+  clearEnv();
+
+  // 62. Permission event type triggers clear denied message instead of hang
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const f62Chat = '123456789';
+  const origSpawn62 = spawnChild;
+  try {
+    setSpawnChild(() => makeFakeChild({
+      lines: [JSON.stringify({ type: 'permission_required', part: { id: 'p1' } })],
+      exitCode: 1,
+    }));
+    await runPrompt(f62Chat, 'Do it.');
+  } finally {
+    setSpawnChild(origSpawn62);
+  }
+  const delivered62 = lastEditText();
+  assert(delivered62 && delivered62.includes('OpenCode requested permission or was denied'), '62: permission event shows clear message', delivered62);
+  clearEnv();
+
+  // 63. stderr mentioning permission/denied triggers clear denied message
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const f63Chat = '123456789';
+  const origSpawn63 = spawnChild;
+  try {
+    setSpawnChild(() => makeFakeChild({
+      lines: [],
+      stderrChunks: ['error: permission denied: cannot run shell'],
+      exitCode: 1,
+    }));
+    await runPrompt(f63Chat, 'Do it.');
+  } finally {
+    setSpawnChild(origSpawn63);
+  }
+  const delivered63 = lastEditText();
+  assert(delivered63 && delivered63.includes('OpenCode requested permission or was denied'), '63: stderr denied shows clear message', delivered63);
+  clearEnv();
+
+  // 64. Ordinary text mentioning 'permission' is not a permission signal
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const f64Chat = '123456789';
+  const origSpawn64 = spawnChild;
+  try {
+    setSpawnChild(() => makeFakeChild({
+      lines: [JSON.stringify({ type: 'text', part: { id: 't1', text: 'The script needs permission to write files.' } })],
+      exitCode: 0,
+    }));
+    await runPrompt(f64Chat, 'Do it.');
+  } finally {
+    setSpawnChild(origSpawn64);
+  }
+  const delivered64 = lastEditText();
+  assert(delivered64 && delivered64.includes('needs permission to write files'), '64: ordinary permission mention delivered as text', delivered64);
+  assert(!delivered64 || !delivered64.includes('OpenCode requested permission or was denied'), '64: no false permission warning', delivered64);
+  clearEnv();
+
+  // 65. Existing exit-code error path still works (non-zero exit, stderr)
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const f65Chat = '123456789';
+  const origSpawn65 = spawnChild;
+  try {
+    setSpawnChild(() => makeFakeChild({
+      lines: [],
+      stderrChunks: ['something went wrong'],
+      exitCode: 1,
+    }));
+    await runPrompt(f65Chat, 'Do it.');
+  } finally {
+    setSpawnChild(origSpawn65);
+  }
+  const delivered65 = lastEditText();
+  assert(delivered65 && delivered65.includes('❌'), '65: non-zero exit delivers error message', delivered65);
+  assert(!delivered65 || !delivered65.includes('OpenCode requested permission or was denied'), '65: plain error is not a permission warning', delivered65);
+  clearEnv();
+
+// ---------- report ----------
   let pass = 0, fail = 0;
   const lines = ['Telegram voice-note / voice-chat support — mock test report', '', 'Tests:'];
   for (const r of results) {

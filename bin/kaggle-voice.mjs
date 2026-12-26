@@ -108,6 +108,51 @@ function configuredDataset() {
   return String(ref || '').trim().replace(/^\/+|\/+$/g, '');
 }
 
+function parseIdleTimeoutSeconds(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) return null;
+  return n;
+}
+
+// Idle timeout for the Kaggle kernel, resolved host-side and injected into the
+// kernel source before SaveKernel. Priority: CLI flag > env > bot config.
+// Returns null when nothing is configured: the kernel keeps its own default
+// (1800s in kernel_service.py), so default behavior is unchanged.
+function resolveIdleTimeoutSeconds(opts = {}) {
+  // 1. CLI flag: --idle-timeout <seconds>
+  const flag = opts.flags && opts.flags['idle-timeout'];
+  if (flag !== undefined && flag !== true) {
+    const n = parseIdleTimeoutSeconds(flag);
+    if (n === null) {
+      console.error(`[kaggle-voice] warning: invalid --idle-timeout "${flag}" (expected positive integer); ignoring.`);
+      return null;
+    }
+    return n;
+  }
+  // 2. Env: OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS (alias KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS)
+  const envRaw = String(process.env.OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS || process.env.KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS || '').trim();
+  if (envRaw) {
+    const n = parseIdleTimeoutSeconds(envRaw);
+    if (n === null) {
+      console.error(`[kaggle-voice] warning: invalid KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS "${envRaw}" (expected positive integer); ignoring.`);
+      return null;
+    }
+    return n;
+  }
+  // 3. Bot config: voice.kaggle.idleTimeoutSeconds
+  const cfg = loadVoiceConfig();
+  const cfgRaw = cfg && cfg.voice && cfg.voice.kaggle && cfg.voice.kaggle.idleTimeoutSeconds;
+  if (cfgRaw !== undefined && cfgRaw !== null) {
+    const n = parseIdleTimeoutSeconds(String(cfgRaw));
+    if (n === null) {
+      console.error(`[kaggle-voice] warning: invalid voice.kaggle.idleTimeoutSeconds "${cfgRaw}" in ${VOICE_CONFIG_FILE} (expected positive integer); ignoring.`);
+      return null;
+    }
+    return n;
+  }
+  return null;
+}
+
 async function discoverKaggleUsername() {
   const cached = loadRemoteConfig().username;
   if (typeof cached === 'string' && cached.trim()) return cached.trim();
@@ -417,7 +462,17 @@ async function waitForMarkers(ref, timeoutMs) {
 }
 
 async function cmdStart(opts) {
-  const source = fs.readFileSync(KERNEL_SRC, 'utf8');
+  let source = fs.readFileSync(KERNEL_SRC, 'utf8');
+  const idleSeconds = resolveIdleTimeoutSeconds(opts);
+  if (idleSeconds !== null) {
+    const line = `os.environ.setdefault("KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS", "${idleSeconds}")\n`;
+    if (!source.includes(line)) {
+      const ctLine = source.match(/^os\.environ\.setdefault\("CTL2_NUM_THREADS", .*\)\n/m);
+      if (ctLine) {
+        source = source.replace(ctLine[0], ctLine[0] + line);
+      }
+    }
+  }
   const ref = await resolveKernelSlug({ flags: opts.flags, allowSession: true });
   const { slug } = parseRef(ref);
   const timeoutSec = Number(opts.flags.timeout || 43200);
@@ -673,6 +728,9 @@ async function ensureVoiceSession(opts = {}) {
       const flags = {};
       if (launchSlug) flags.slug = launchSlug;
       if (wantDataset) flags.dataset = wantDataset;
+      if (opts.flags && opts.flags['idle-timeout'] !== undefined && opts.flags['idle-timeout'] !== true) {
+        flags['idle-timeout'] = opts.flags['idle-timeout'];
+      }
       await cmdStart({ flags });
       const session = loadSession();
       if (!session || !session.apiUrl || !session.token) {
@@ -839,7 +897,7 @@ function isVoiceWarm() {
 
 function usage(exitCode = 0) {
   const msg = `Usage:
-  kaggle-voice start [--slug <owner/slug>] [--dataset <owner/dataset>] [--timeout <seconds>] [--start-timeout <seconds>]
+  kaggle-voice start [--slug <owner/slug>] [--dataset <owner/dataset>] [--idle-timeout <seconds>] [--timeout <seconds>] [--start-timeout <seconds>]
   kaggle-voice ensure
   kaggle-voice stop
   kaggle-voice status
@@ -930,6 +988,7 @@ export {
   loadSession,
   saveSession,
   resolveKernelSlug,
+  resolveIdleTimeoutSeconds,
   normalizeKernelSlug,
   isDeadKernelStatus,
   TOKEN_FILE,

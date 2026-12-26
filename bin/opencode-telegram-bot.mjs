@@ -45,6 +45,22 @@ const OPENCODE_BIN = config.opencodeBin || (USR_BIN && fs.existsSync(path.join(U
 const DEFAULT_CWD = config.workdir || HOME;
 const MAX_CHUNK = 3500;
 
+// `spawn` is replaceable through `spawnChild` so unit tests can inject a fake
+// opencode child process instead of spawning a real binary.
+let spawnChild = spawn;
+export function setSpawnChild(fn) { spawnChild = fn; }
+
+// Permission/approval detection signals (conservative, to avoid false
+// positives on ordinary text). Event type match covers dedicated
+// permission/approval events; part/state status covers structured statuses;
+// part/state text only matches phrases that indicate approval/permission is
+// awaited or required, not a mere mention of the word.
+const PERMISSION_EVENT_TYPE = /permission|approval/i;
+const PERMISSION_TEXT_SIGNAL = /awaiting (?:permission|approval)|(?:permission|approval) required|waiting for (?:permission|approval)/i;
+// Stderr match also covers "denied" (exit-with-error path).
+const PERMISSION_STDERR = /permission|approval|denied/i;
+const PERMISSION_DENIED_MSG = '⚠️ OpenCode requested permission or was denied. autoApprove is off — check the OpenCode permission settings, or enable autoApprove only if you trust the task.';
+
 const HELP_TEXT = `🤖 OpenCode Telegram Bot
 
 Send any text message and OpenCode will reply in an ongoing session.
@@ -57,6 +73,8 @@ Commands:
 /stop — interrupt the running request (cancels queued messages too)
 /model [provider/model | reset] — show or set the model
 /cd [path] — show or change the working directory (starts a new session)
+/voice [on|off|status|name <voice>|speed <value>] — voice replies settings
+/warm — warm up the Kaggle voice kernel before first use
 
 Everything runs on this device through OpenCode.`;
 
@@ -322,6 +340,13 @@ const KOKORO_DEFAULT_SPEED = 1;
 // LAME MP3 sample rates (Hz) supported by the vendored lamejs encoder.
 const MP3_SUPPORTED_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 const MAX_VOICE_BYTES = 20 * 1024 * 1024; // Telegram cloud download limit
+
+// Voice-note chunking: split long speakable text into ordered chunks. Each
+// chunk targets ~VOICE_CHUNK_TARGET chars and never exceeds VOICE_CHUNK_MAX,
+// is cut at sentence/word boundaries (never mid-word), and the total is capped
+// at maxVoiceChars as before.
+const VOICE_CHUNK_TARGET = 300;
+const VOICE_CHUNK_MAX = 400;
 
 // Lazy load of the Kaggle voice host helper (kept out of the critical import
 // path so importing the bot never touches Kaggle or the network).
@@ -642,7 +667,7 @@ async function handleVoiceMessage(chatId, msg) {
 function toSpeakable(text) {
   let s = String(text);
   s = s.replace(/```[\s\S]*?```/g, ' ');
-  s = s.replace(/`[^`\n]+`/g, ' ');
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => (code.length <= 40 ? code : ' '));
   s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
   s = s.replace(/https?:\/\/\S+/g, ' ');
   s = s.replace(/\*\*|__/g, '');
@@ -877,55 +902,143 @@ async function sendVoiceNote(chatId, audioBuffer, opts = {}) {
   return data.result;
 }
 
+// Split speakable text into ordered voice-note chunks. Chunks are cut at
+// sentence boundaries (preferred) or word boundaries, never mid-word. Each
+// chunk targets ~VOICE_CHUNK_TARGET chars and never exceeds VOICE_CHUNK_MAX
+// unless a single token is longer than that. The total text is capped at
+// maxTotal (maxVoiceChars) as before.
+function splitVoiceChunks(text, maxTotal) {
+  const str = String(text ?? '');
+  const cap = Number.isFinite(maxTotal) && maxTotal > 0 ? Math.min(str.length, maxTotal) : str.length;
+  const sliced = str.slice(0, cap);
+  const chunks = [];
+  let start = 0;
+  const len = sliced.length;
+  while (start < len) {
+    while (start < len && sliced[start] === ' ') start++;
+    if (start >= len) break;
+    // The rest fits in one chunk: emit it and stop (short texts are not split).
+    if (len - start <= VOICE_CHUNK_MAX) {
+      chunks.push(sliced.slice(start));
+      break;
+    }
+    const end = start + VOICE_CHUNK_MAX; // < len
+    let cut = -1;
+    const scanFrom = start + Math.floor(VOICE_CHUNK_TARGET / 2);
+    for (let i = Math.max(scanFrom, start); i < end; i++) {
+      const ch = sliced[i];
+      if (ch === '.' || ch === '!' || ch === '?') {
+        if (sliced[i + 1] === ' ') { cut = i + 1; break; }
+      }
+    }
+    if (cut <= start) {
+      let lastSpace = -1;
+      for (let i = end - 1; i > start; i--) {
+        if (sliced[i] === ' ') { lastSpace = i; break; }
+      }
+      if (lastSpace > start) cut = lastSpace;
+      else {
+        // No break point within hardMax: take the rest of this token whole
+        // (next space or end of text) rather than splitting mid-word.
+        const nextSpace = sliced.indexOf(' ', end);
+        cut = nextSpace === -1 ? len : nextSpace;
+      }
+    }
+    chunks.push(sliced.slice(start, cut));
+    start = cut;
+  }
+  return chunks.filter((c) => c.trim().length > 0);
+}
+
+// Return a TTS config for a specific chat, applying per-chat voiceName /
+// voiceSpeed overrides (from /voice name | /voice speed) on top of the
+// resolved config. The resolved config object is not mutated.
+function ttsForChat(tts, cs) {
+  if (!tts) return tts;
+  const out = { ...tts, kokoro: tts.kokoro ? { ...tts.kokoro } : undefined };
+  const voice = (cs && cs.voiceName) || tts.voice || '';
+  if (voice) out.voice = voice;
+  let speed = (cs && cs.voiceSpeed !== undefined) ? Number(cs.voiceSpeed) : (out.kokoro && out.kokoro.speed);
+  if (out.kokoro && Number.isFinite(speed)) {
+    speed = Math.min(2, Math.max(0.5, speed));
+    out.kokoro.speed = speed;
+  }
+  return out;
+}
+
 async function handleVoiceReply(chatId, placeholderId, finalText) {
   const vcfg = resolveVoiceConfig();
   const cs = chatState(chatId);
+  const run = runs.get(String(chatId));
   const chatOn = cs.voiceReplies !== undefined ? cs.voiceReplies : vcfg.replyWithVoice;
   const voiceOn = vcfg.enabled && chatOn && !!vcfg.tts;
   let speakable = toSpeakable(finalText);
   const truncated = speakable.length > vcfg.maxVoiceChars;
   if (truncated) speakable = speakable.slice(0, vcfg.maxVoiceChars);
   let voiceSent = false;
-  if (voiceOn) {
-    let audio = null;
-    let viaKokoroFallback = false;
-    try {
-      audio = await synthesizeSpeech(speakable, vcfg.tts, { slug: vcfg.kaggleSlug, dataset: vcfg.kaggleDataset });
-    } catch (e) {
-      logErr('voice reply failed:', e.message);
-      if (vcfg.tts.provider === 'kaggle' && vcfg.tts.kokoroFallback) {
-        try {
-          const kokoroCfg = {
-            provider: 'kokoro',
-            apiKey: '',
-            apiUrl: '',
-            model: '',
-            voice: vcfg.tts.voice,
-            kokoro: vcfg.tts.kokoro,
-          };
-          audio = await ttsKokoro(speakable, kokoroCfg);
-          viaKokoroFallback = true;
-          log('voice reply: Kaggle TTS failed; used opt-in Kokoro HF Space fallback (text sent to public Space)');
-        } catch (e2) {
-          logErr('Kokoro fallback failed:', e2.message);
-        }
-      }
-    }
-    if (audio) {
+  let fullTextDelivered = false;
+  // Cancellation signal owned by the run; /stop aborts it so remaining chunks
+  // are skipped. When called without a run there is nothing to cancel.
+  const abortSignal = run && run.voiceAbort ? run.voiceAbort.signal : undefined;
+  const deliverFullText = async () => {
+    if (fullTextDelivered) return;
+    fullTextDelivered = true;
+    await deliverResponse(chatId, placeholderId, finalText);
+  };
+  if (voiceOn && speakable.length) {
+    const chunks = splitVoiceChunks(speakable, vcfg.maxVoiceChars);
+    const tts = ttsForChat(vcfg.tts, cs);
+    let placeholderDeleted = false;
+    for (let i = 0; i < chunks.length; i++) {
+      if (abortSignal && abortSignal.aborted) break;
+      let audio = null;
+      let viaKokoroFallback = false;
       try {
-        const isKaggle = vcfg.tts.provider === 'kaggle' && !viaKokoroFallback;
-        await sendVoiceNote(chatId, audio, isKaggle ? { filename: 'reply.ogg', mime: 'audio/ogg' } : undefined);
-        voiceSent = true;
-        if (placeholderId) {
-          try { await tg('deleteMessage', { chat_id: chatId, message_id: placeholderId }); } catch {}
-        }
+        audio = await synthesizeSpeech(chunks[i], tts, { slug: vcfg.kaggleSlug, dataset: vcfg.kaggleDataset });
       } catch (e) {
-        logErr('voice reply send failed:', e.message);
+        logErr(`voice chunk ${i + 1} failed:`, e.message);
+        if (vcfg.tts.provider === 'kaggle' && vcfg.tts.kokoroFallback && !(abortSignal && abortSignal.aborted)) {
+          try {
+            const kokoroCfg = {
+              provider: 'kokoro',
+              apiKey: '',
+              apiUrl: '',
+              model: '',
+              voice: tts.voice,
+              kokoro: tts.kokoro,
+            };
+            audio = await ttsKokoro(chunks[i], kokoroCfg);
+            viaKokoroFallback = true;
+            log('voice chunk: Kaggle TTS failed; used opt-in Kokoro HF Space fallback (text sent to public Space)');
+          } catch (e2) {
+            logErr(`voice chunk ${i + 1} Kokoro fallback failed:`, e2.message);
+          }
+        }
       }
+      if (abortSignal && abortSignal.aborted) break;
+      if (audio) {
+        try {
+          const isKaggle = vcfg.tts.provider === 'kaggle' && !viaKokoroFallback;
+          await sendVoiceNote(chatId, audio, isKaggle ? { filename: 'reply.ogg', mime: 'audio/ogg' } : undefined);
+          voiceSent = true;
+          if (!placeholderDeleted && placeholderId) {
+            try { await tg('deleteMessage', { chat_id: chatId, message_id: placeholderId }); } catch {}
+            placeholderDeleted = true;
+          }
+        } catch (e) {
+          logErr(`voice chunk ${i + 1} send failed:`, e.message);
+          await deliverFullText();
+          break;
+        }
+      } else {
+        await deliverFullText();
+        break;
+      }
+      if (i < chunks.length - 1) await sleep(0); // yield so a concurrent /stop can cancel remaining chunks
     }
   }
   if (!voiceSent || truncated || vcfg.replyTextAlso) {
-    await deliverResponse(chatId, placeholderId, finalText);
+    if (!fullTextDelivered) await deliverResponse(chatId, placeholderId, finalText);
   }
 }
 
@@ -982,6 +1095,23 @@ function truncate(s, n) {
   return str.length > n ? `${str.slice(0, n)}…` : str;
 }
 
+function isPermissionSignal(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  if (typeof ev.type === 'string' && PERMISSION_EVENT_TYPE.test(ev.type)) return true;
+  for (const obj of [ev.part, ev.state]) {
+    if (!obj || typeof obj !== 'object') continue;
+    const status = obj.status;
+    if (typeof status === 'string' && PERMISSION_EVENT_TYPE.test(status)) return true;
+    const st = obj.state;
+    if (typeof st === 'string' && PERMISSION_EVENT_TYPE.test(st)) return true;
+    // Text only signals when it indicates approval/permission is awaited or
+    // required — an ordinary mention of the word must not trigger this.
+    const text = obj.text;
+    if (typeof text === 'string' && PERMISSION_TEXT_SIGNAL.test(text)) return true;
+  }
+  return false;
+}
+
 function handleEventLine(run, line) {
   let ev;
   try {
@@ -996,10 +1126,39 @@ function handleEventLine(run, line) {
     cs.sessionId = ev.sessionID;
     saveState();
   }
+
+  // Defensive permission/approval detection: surface a clear message instead
+  // of a hang or generic/silent failure when OpenCode awaits approval or is
+  // denied.
+  if (isPermissionSignal(ev)) {
+    run.permissionDenied = true;
+    return;
+  }
+
   if (!ev || !ev.part) return;
+
+  // Step boundaries delimit per-step text collection: reset on step_start,
+  // and only text from the final step (step_finish.reason === "stop") is
+  // kept as the delivered answer; intermediate step text (e.g. reason
+  // "tool-calls") is ignored.
+  if (ev.type === 'step_start') {
+    run.stepParts = new Map();
+    return;
+  }
+  if (ev.type === 'step_finish') {
+    const sp = run.stepParts || new Map();
+    if (ev.part && typeof ev.part.reason === 'string' && ev.part.reason === 'stop') {
+      run.finalParts = new Map(sp);
+    }
+    run.lastStepParts = new Map(sp);
+    run.stepParts = null;
+    return;
+  }
+
   if (ev.type === 'text' && typeof ev.part.text === 'string') {
-    const id = ev.part.id || `text-${run.parts.size}`;
-    run.parts.set(id, ev.part.text);
+    const target = run.stepParts || run.parts;
+    const id = ev.part.id || `text-${target.size}`;
+    target.set(id, ev.part.text);
   } else if (ev.type === 'tool_use') {
     run.currentTool = ev.part.tool || 'tool';
   }
@@ -1043,6 +1202,7 @@ async function stopChat(chatId) {
   const run = runs.get(key);
   if (!run) return false;
   run.stopped = true;
+  run.voiceAbort?.abort(); // cancel any in-flight voice-note chunking for this chat
   const sid = run.sessionId || chatState(key).sessionId;
   if (sid) {
     runOpencodeApi(['api', 'post', `/api/session/${sid}/interrupt`]).catch(() => {});
@@ -1060,8 +1220,51 @@ async function stopChat(chatId) {
   return true;
 }
 
+// Warm up the Kaggle voice kernel before it is needed. Runs in the background
+// (fire-and-forget) so the poll loop is never blocked. Restricted to allowed
+// chats by handleUpdate before handleCommand is reached.
+async function cmdWarm(chatId) {
+  const key = String(chatId);
+  const vcfg = resolveVoiceConfig();
+  let h;
+  try {
+    h = await loadVoiceHelper();
+  } catch (e) {
+    await safeSend(key, `❌ Voice warm failed: ${e.message}`);
+    return;
+  }
+  try {
+    if (h.isVoiceWarm && h.isVoiceWarm()) {
+      await safeSend(key, '🎙 Voice kernel already warm.');
+      return;
+    }
+  } catch {}
+  // Fire-and-forget: do not await, so polling is not blocked while the kernel
+  // cold-starts (which can take several minutes).
+  (async () => {
+    try {
+      await safeSend(key, '⏳ Warming up the Kaggle voice kernel…');
+      await h.ensureVoiceSession({
+        onColdStart: async () => {
+          try { await safeSend(key, '⏳ Cold-starting the Kaggle voice kernel (first run, may take a few minutes)…'); } catch {}
+        },
+        slug: vcfg.kaggleSlug,
+        dataset: vcfg.kaggleDataset,
+      });
+      await safeSend(key, '🎙 Voice kernel is warm and ready.');
+    } catch (e) {
+      await safeSend(key, `❌ Voice warm failed: ${e && e.message ? e.message : String(e)}`);
+    }
+  })();
+}
+
 function shouldAutoApprove(cfg = config) {
   return !!(cfg && cfg.autoApprove === true);
+}
+
+function autoApproveWarning() {
+  if (!shouldAutoApprove(config)) return '';
+  return '⚠️ WARNING: autoApprove is ON — OpenCode will run without human approval. Review this carefully.';
 }
 
 async function runPrompt(chatId, text, opts = {}) {
@@ -1080,10 +1283,15 @@ async function runPrompt(chatId, text, opts = {}) {
     chatId: key,
     proc: null,
     stopped: false,
+    voiceAbort: new AbortController(),
     spawnError: null,
     placeholderId: null,
     sessionId: cs.sessionId || null,
     parts: new Map(),
+    stepParts: null,
+    finalParts: null,
+    lastStepParts: null,
+    permissionDenied: false,
     raw: '',
     stderr: '',
     currentTool: null,
@@ -1141,7 +1349,7 @@ async function runPrompt(chatId, text, opts = {}) {
 
     let child;
     try {
-      child = spawn(OPENCODE_BIN, args, {
+      child = spawnChild(OPENCODE_BIN, args, {
         cwd,
         env: { ...process.env, PATH: PATH_WITH_USR },
         detached: true,
@@ -1164,10 +1372,17 @@ async function runPrompt(chatId, text, opts = {}) {
           buf = buf.slice(idx + 1);
           if (line) handleEventLine(run, line);
         }
+        // A permission/approval request mid-stream means OpenCode will await
+        // a human approval that this bot cannot grant — stop the process so
+        // the run does not hang; the exit path surfaces the warning below.
+        if (run.permissionDenied) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
       });
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', (d) => {
         run.stderr = (run.stderr + d).slice(-8000);
+        if (PERMISSION_STDERR.test(d)) run.permissionDenied = true;
       });
 
       const exitInfo = await new Promise((resolve) => {
@@ -1191,7 +1406,26 @@ async function runPrompt(chatId, text, opts = {}) {
     if (run.ticker) clearInterval(run.ticker);
     try { await run.tickPromise; } catch {}
 
-    const finalText = Array.from(run.parts.values()).join('\n\n').trim();
+    // Final-answer only: text from the final step (step_finish.reason ===
+    // "stop") is used as the answer; intermediate step text is ignored. If no
+    // stop marker was seen, fall back to the last step's parts, else the
+    // accumulated global parts.
+    const finalParts = run.finalParts || run.lastStepParts || run.parts;
+    const finalText = Array.from(finalParts.values()).join('\n\n').trim();
+
+    // Defensive permission/approval handling: a JSON event indicating OpenCode
+    // awaits approval/permission, or stderr mentioning permission/approval/
+    // denied, surfaces a clear message instead of hanging or silently failing.
+    if (run.permissionDenied) {
+      const errText = cleanAnsi((run.stderr || '').trim());
+      const tail = errText ? ` ${truncate(redact(errText), 1500)}` : '';
+      await editStatus(
+        key,
+        run.placeholderId,
+        `${PERMISSION_DENIED_MSG}${tail}`
+      );
+      return;
+    }
 
     if (run.stopped) {
       await editStatus(key, run.placeholderId, '⏹ Stopped.');
@@ -1395,7 +1629,10 @@ async function handleCommand(chatId, command, arg) {
 
     case 'voice': {
       const vcfg = resolveVoiceConfig();
-      const sub = (arg || '').toLowerCase();
+      const rawSub = (arg || '').trim();
+      const spaceIdx = rawSub.indexOf(' ');
+      const sub = spaceIdx === -1 ? rawSub.toLowerCase() : rawSub.slice(0, spaceIdx).toLowerCase();
+      const rest = spaceIdx === -1 ? '' : rawSub.slice(spaceIdx + 1).trim();
       const cs = chatState(key);
       if (sub === 'on') {
         cs.voiceReplies = true;
@@ -1409,18 +1646,56 @@ async function handleCommand(chatId, command, arg) {
         await safeSend(key, '🎙 Voice replies disabled.');
         return true;
       }
+      if (sub === 'name') {
+        if (!rest) {
+          await safeSend(key, '❌ Voice name is empty. Usage: /voice name <voice>.');
+          return true;
+        }
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(rest)) {
+          await safeSend(key, '❌ Invalid voice name. Use letters, digits, _ and - (1-64 chars).');
+          return true;
+        }
+        cs.voiceName = rest;
+        saveState();
+        await safeSend(key, `🎙 Voice set to: ${rest}`);
+        return true;
+      }
+      if (sub === 'speed') {
+        if (!rest) {
+          await safeSend(key, '❌ Speed value is empty. Usage: /voice speed <0.5-2.0>.');
+          return true;
+        }
+        const n = Number(rest);
+        if (!Number.isFinite(n) || !/^-?\d+(\.\d+)?$/.test(rest)) {
+          await safeSend(key, `❌ Invalid speed "${rest}". Use a number (clamped to 0.5-2.0).`);
+          return true;
+        }
+        cs.voiceSpeed = Math.min(2, Math.max(0.5, n));
+        saveState();
+        await safeSend(key, `🎙 Speed set to: ${cs.voiceSpeed}`);
+        return true;
+      }
       const stt = vcfg.stt;
       const tts = vcfg.tts;
       const chatOn = cs.voiceReplies !== undefined ? cs.voiceReplies : vcfg.replyWithVoice;
       const voiceOn = vcfg.enabled && chatOn && !!tts;
+      const defaultVoice = (tts && tts.voice) || '(default)';
+      const defaultSpeed = (tts && tts.kokoro && Number.isFinite(tts.kokoro.speed)) ? tts.kokoro.speed : 1;
       const lines = [
         `🎙 Voice replies: ${voiceOn ? 'on' : 'off'}`,
+        `Voice: ${cs.voiceName || defaultVoice}${cs.voiceName !== undefined ? ' (per-chat)' : ''}`,
+        `Speed: ${cs.voiceSpeed !== undefined ? String(cs.voiceSpeed) : String(defaultSpeed)}${cs.voiceSpeed !== undefined ? ' (per-chat)' : ''}`,
         `STT: ${stt ? stt.provider + ' (configured)' : 'not configured'}`,
         `TTS: ${tts ? tts.provider + ' (configured)' : 'not configured'}`,
         `Max voice chars: ${vcfg.maxVoiceChars}`,
         `Send text too: ${vcfg.replyTextAlso ? 'yes' : 'no'}`,
       ];
       await safeSend(key, lines.join('\n'));
+      return true;
+    }
+
+    case 'warm': {
+      await cmdWarm(key);
       return true;
     }
 
@@ -1536,6 +1811,8 @@ async function main() {
     } catch {}
     process.exit(1);
   }
+  const autoWarn = autoApproveWarning();
+  if (autoWarn) log(`WARNING: ${autoWarn}`);
 
   try { await tg('deleteWebhook', { drop_pending_updates: false }); } catch (e) { log('deleteWebhook:', e.message); }
 
@@ -1549,7 +1826,8 @@ async function main() {
         { command: 'session', description: 'Show session ID' },
         { command: 'model', description: 'Show or set model' },
         { command: 'cd', description: 'Show or change working directory' },
-        { command: 'voice', description: 'Voice replies status / toggle' },
+        { command: 'voice', description: 'Voice replies settings' },
+        { command: 'warm', description: 'Warm up the Kaggle voice kernel' },
       ],
     });
   } catch (e) {
@@ -1558,7 +1836,8 @@ async function main() {
 
   for (const id of ALLOWED) {
     try {
-      await tg('sendMessage', { chat_id: id, text: '✅ OpenCode Telegram bot is online.' });
+      const notice = '✅ OpenCode Telegram bot is online.' + (autoWarn ? '\n' + autoWarn : '');
+      await tg('sendMessage', { chat_id: id, text: notice });
     } catch (e) {
       log(`online notice to ${id} failed: ${e.message}`);
     }
@@ -1577,6 +1856,8 @@ if (isMain) main();
 
 export {
   runPrompt,
+  spawnChild,
+  handleEventLine,
   handleUpdate,
   handleCommand,
   chatState,
@@ -1600,4 +1881,5 @@ export {
   downloadVoiceFile,
   toSpeakable,
   shouldAutoApprove,
+  autoApproveWarning,
 };

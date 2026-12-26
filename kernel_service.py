@@ -42,10 +42,15 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-os.environ.setdefault("OMP_NUM_THREADS", "2")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
-os.environ.setdefault("MKL_NUM_THREADS", "2")
-os.environ.setdefault("CTL2_NUM_THREADS", "2")
+TTS_THREADS = int(
+    os.environ.get("KAGGLE_VOICE_TTS_THREADS")
+    or os.environ.get("TTS_THREADS")
+    or "2"
+)
+os.environ.setdefault("OMP_NUM_THREADS", str(TTS_THREADS))
+os.environ.setdefault("OPENBLAS_NUM_THREADS", str(TTS_THREADS))
+os.environ.setdefault("MKL_NUM_THREADS", str(TTS_THREADS))
+os.environ.setdefault("CTL2_NUM_THREADS", str(TTS_THREADS))
 
 API_PORT = 8000
 API_HOST = "127.0.0.1"
@@ -94,11 +99,15 @@ RELEASE_BASE = (
     "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
     "model-files-v1.1"
 )
+# Preference order: fp32 first (measurably fastest on Kaggle CPU, acceptable
+# audio), then int8, then fp16 as fallback. Override with
+# KAGGLE_VOICE_KOKORO_MODEL to pin a specific model.
 KOKORO_MODELS = [
+    ("kokoro-v1.0.onnx", "fp32"),
     ("kokoro-v1.0.int8.onnx", "int8"),
     ("kokoro-v1.0.fp16.onnx", "fp16"),
-    ("kokoro-v1.0.onnx", "fp32"),
 ]
+SELECTED_KOKORO_MODEL = os.environ.get("KAGGLE_VOICE_KOKORO_MODEL")
 VOICES_FILE = "voices-v1.0.bin"
 
 MAX_TTS_CHARS = 5000
@@ -510,9 +519,11 @@ def build_app(state):
             "ok": True,
             "tts_provider": "kokoro-onnx",
             "tts_model": state["kokoro_model"],
+            "tts_threads": TTS_THREADS,
+            "voices": state["voices"],
+            "voices_count": len(state["voices"]),
             "stt_model": "faster-whisper-base",
             "models_dir": MODEL_DIR,
-            "voices_count": len(state["voices"]),
             "kokoro_loaded": state["kokoro"] is not None,
             "whisper_loaded": state["whisper"] is not None,
             "jobs_queued": sum(1 for j in jobs.values() if j["status"] in ("queued", "running")),
@@ -635,7 +646,14 @@ async def main():
 
     models_preexisting = 0
     chosen_model = None
-    for model_name, precision in KOKORO_MODELS:
+    # Env-pinned model first (if set), then the preference order, with fallback
+    # if the pinned/download fails. Never duplicates the pinned model.
+    if SELECTED_KOKORO_MODEL:
+        preferred = [(SELECTED_KOKORO_MODEL, "env")]
+    else:
+        preferred = []
+    models_to_try = preferred + [m for m in KOKORO_MODELS if m[0] != SELECTED_KOKORO_MODEL]
+    for model_name, precision in models_to_try:
         out = os.path.join(KOKORO_DIR, model_name)
         ok, source = ensure_model_asset(model_name, out, model_name, 1_000_000)
         if source in ("working", "dataset"):

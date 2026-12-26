@@ -12,7 +12,8 @@
     "replyTextAlso": false,
     "kaggle": {
       "slug": "",
-      "dataset": ""
+      "dataset": "",
+      "idleTimeoutSeconds": 1800
     },
     "stt": {
       "provider": "auto",
