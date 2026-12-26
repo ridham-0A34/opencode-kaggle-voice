@@ -1,0 +1,33 @@
+{
+  "token": "<TELEGRAM_BOT_TOKEN>",
+  "allowedChats": [123456789],
+  "workdir": "~",
+  "autoApprove": true,
+  "model": "",
+  "agent": "",
+  "voice": {
+    "enabled": true,
+    "replyWithVoice": true,
+    "maxVoiceChars": 1200,
+    "replyTextAlso": false,
+    "stt": {
+      "provider": "auto",
+      "apiKey": "",
+      "apiUrl": "",
+      "model": "",
+      "language": ""
+    },
+    "tts": {
+      "provider": "auto",
+      "apiKey": "",
+      "apiUrl": "",
+      "model": "",
+      "voice": "",
+      "kokoro": {
+        "apiUrl": "",
+        "lang": "en-us",
+        "speed": 1
+      }
+    }
+  }
+}

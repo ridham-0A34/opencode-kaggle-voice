@@ -1,0 +1,34 @@
+# Logs and generated reports
+*.log
+report*.txt
+reports/
+
+# Temporary test outputs
+.tmp*/
+test-*/
+**/test-output*/
+
+# Dependencies
+node_modules/
+
+# Environment / secrets (never commit)
+.env
+.env.*
+
+# Runtime session & state (mode 600; owned by kaggle-voice / bot — never commit)
+session.json
+*.session.json
+state.json
+*.state.json
+bot.pid
+bot.log
+
+# Audio test artifacts
+*.ogg
+*.wav
+*.mp3
+*.pcm
+
+# OS
+.DS_Store
+Thumbs.db

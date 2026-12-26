@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# CLI wrapper for the Kaggle CPU voice STT+TTS host helper.
+# Usage: kaggle-voice {start|ensure|stop|status|sync|logs [n]|stt <file>|tts <text>}
+# Delegates to kaggle-voice.mjs (Node built-ins only).
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HELPER_JS="${KAGGLE_VOICE_HELPER:-$SCRIPT_DIR/kaggle-voice.mjs}"
+if [ ! -f "$HELPER_JS" ]; then
+  HELPER_JS="${HOME:?HOME is not set}/.local/bin/kaggle-voice.mjs"
+fi
+
+[ -f "$HELPER_JS" ] || { echo "kaggle-voice: missing helper $HELPER_JS" >&2; exit 1; }
+command -v node >/dev/null 2>&1 || { echo "kaggle-voice: node is required" >&2; exit 1; }
+
+cmd="${1:-status}"
+shift || true
+exec node "$HELPER_JS" "$cmd" "$@"
