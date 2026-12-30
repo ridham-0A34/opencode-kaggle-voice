@@ -96,7 +96,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // State
 // ---------------------------------------------------------------------------
 
-let state = { offset: 0, chats: {} };
+let state = { offset: 0, chats: {}, pendingReplies: [] };
 
 function loadState() {
   try {
@@ -104,6 +104,9 @@ function loadState() {
     if (raw && typeof raw === 'object') {
       state.offset = Number.isFinite(raw.offset) ? raw.offset : 0;
       state.chats = raw.chats && typeof raw.chats === 'object' ? raw.chats : {};
+      state.pendingReplies = Array.isArray(raw.pendingReplies)
+        ? raw.pendingReplies.filter((x) => x && x.chatId && typeof x.text === 'string').slice(-5)
+        : [];
     }
   } catch {
     // No state yet.
@@ -138,7 +141,59 @@ function chatState(chatId) {
 // Telegram API
 // ---------------------------------------------------------------------------
 
+// Telegram rate-limit gate. A 429 includes parameters.retry_after, which can
+// be hours when an automated edit loop gets flagged. Never sleep inside a
+// request for a long wait: record the deadline, fail fast, skip non-essential
+// traffic until it expires, and queue final replies for delivery afterwards.
+// Polling (getUpdates/getMe) is not gated.
+const TG_FLOOD_GATED = new Set([
+  'sendMessage',
+  'editMessageText',
+  'editMessageCaption',
+  'editMessageReplyMarkup',
+  'sendVoice',
+  'sendAudio',
+  'sendDocument',
+  'sendPhoto',
+  'sendChatAction',
+]);
+const TG_MAX_INLINE_RETRY_MS = 8000;
+let tgFloodUntil = 0;
+let tgFloodDeadlineLogged = 0;
+
+function tgFloodRemainingMs() {
+  return Math.max(0, tgFloodUntil - Date.now());
+}
+
+function tgFloodError(retryAfterSec) {
+  const e = new Error(`telegram flood wait active (retry after ${retryAfterSec}s)`);
+  e.code = 429;
+  e.retryAfter = retryAfterSec;
+  e.floodGate = true;
+  return e;
+}
+
+function noteTelegramFlood(retryAfterSec) {
+  const sec = Number(retryAfterSec);
+  const waitSec = Number.isFinite(sec) && sec > 0 ? sec : 1;
+  const until = Date.now() + waitSec * 1000;
+  if (until > tgFloodUntil) tgFloodUntil = until;
+  if (tgFloodUntil > tgFloodDeadlineLogged) {
+    tgFloodDeadlineLogged = tgFloodUntil;
+    log(`telegram rate limit: pausing sends for ${Math.ceil(waitSec)}s (until ${new Date(tgFloodUntil).toISOString().slice(11, 19)}Z)`);
+  }
+}
+
+function resetTelegramFloodGate() {
+  tgFloodUntil = 0;
+  tgFloodDeadlineLogged = 0;
+}
+
 async function tg(method, payload = {}, opts = {}) {
+  if (TG_FLOOD_GATED.has(method)) {
+    const left = tgFloodRemainingMs();
+    if (left > 0) throw tgFloodError(Math.ceil(left / 1000));
+  }
   const timeoutMs = opts.timeoutMs ?? 20000;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -165,6 +220,7 @@ async function tg(method, payload = {}, opts = {}) {
       err.code = data.error_code;
       err.description = data.description || '';
       err.retryAfter = data.parameters && data.parameters.retry_after;
+      if (err.code === 429) noteTelegramFlood(err.retryAfter);
       throw err;
     }
     return data.result;
@@ -185,7 +241,9 @@ async function sendMessageWithRetry(chatId, text, extra = {}) {
     } catch (e) {
       lastErr = e;
       if (e.code === 429) {
-        await sleep(((e.retryAfter || 1) * 1000) + 200);
+        const waitMs = ((Number(e.retryAfter) || 1) * 1000) + 200;
+        if (waitMs > TG_MAX_INLINE_RETRY_MS) throw e;
+        await sleep(waitMs);
         continue;
       }
       throw e;
@@ -198,8 +256,70 @@ async function safeSend(chatId, text) {
   try {
     return await sendMessageWithRetry(chatId, text);
   } catch (e) {
-    logErr(`send to ${chatId} failed:`, e.message);
+    if (!e.floodGate) logErr(`send to ${chatId} failed:`, e.message);
     return null;
+  }
+}
+
+// Pending replies that hit a long Telegram flood wait. They are stored in
+// state.json (mode 600) and delivered in order once the wait expires, so a
+// rate limit never holds a run open or silently loses the reply forever.
+let pendingDrainTimer = null;
+let drainingPending = false;
+
+function pendingRepliesList() {
+  if (!Array.isArray(state.pendingReplies)) state.pendingReplies = [];
+  return state.pendingReplies;
+}
+
+function schedulePendingDrain() {
+  const list = pendingRepliesList();
+  if (!list.length || pendingDrainTimer) return;
+  const waitMs = tgFloodRemainingMs();
+  const delay = Math.min(Math.max(waitMs + 1000, 2000), 30 * 60 * 1000);
+  pendingDrainTimer = setTimeout(() => {
+    pendingDrainTimer = null;
+    drainPendingReplies().catch((e) => logErr('pending reply drain:', e.message));
+  }, delay);
+  pendingDrainTimer.unref?.();
+}
+
+function queuePendingReply(chatId, text, placeholderId = null) {
+  const list = pendingRepliesList();
+  const item = { chatId: String(chatId), text: String(text), placeholderId: placeholderId || null, at: Date.now() };
+  if (!list.some((x) => x.chatId === item.chatId && x.text === item.text)) list.push(item);
+  while (list.length > 5) list.shift();
+  saveState();
+  const waitSec = Math.ceil(tgFloodRemainingMs() / 1000);
+  log(`reply to ${item.chatId} queued (Telegram rate limit${waitSec > 0 ? `, ~${waitSec}s left` : ''})`);
+  schedulePendingDrain();
+}
+
+async function drainPendingReplies() {
+  if (drainingPending) return;
+  const list = pendingRepliesList();
+  if (!list.length) return;
+  if (tgFloodRemainingMs() > 0) { schedulePendingDrain(); return; }
+  drainingPending = true;
+  try {
+    while (list.length) {
+      if (tgFloodRemainingMs() > 0) break;
+      const item = list[0];
+      try {
+        await deliverResponse(item.chatId, item.placeholderId, item.text);
+        list.shift();
+        saveState();
+        if (list.length) await sleep(1500);
+      } catch (e) {
+        if (e.code === 429) break;
+        logErr(`queued reply to ${item.chatId} dropped:`, e.message);
+        list.shift();
+        saveState();
+      }
+    }
+  } finally {
+    drainingPending = false;
+    if (list.length) schedulePendingDrain();
   }
 }
 
@@ -274,7 +394,9 @@ async function editOne(chatId, messageId, chunk) {
         return true;
       } catch (e) {
         if (e.code === 429) {
-          await sleep(((e.retryAfter || 1) * 1000) + 200);
+          const waitMs = ((Number(e.retryAfter) || 1) * 1000) + 200;
+          if (waitMs > TG_MAX_INLINE_RETRY_MS) break;
+          await sleep(waitMs);
           continue;
         }
         if (/message is not modified/i.test(e.description || '')) return true;
@@ -416,6 +538,17 @@ function scheduleColdViewCleanup(view, delayMs) {
 
 async function renderColdStartView(view) {
   if (!view || view.deleted) return;
+  if (tgFloodRemainingMs() > 0) {
+    if ((view.phase === 'ready' || view.phase === 'error') && !view.floodRenderTimer) {
+      const ms = Math.min(tgFloodRemainingMs() + 1000, 15 * 60 * 1000);
+      view.floodRenderTimer = setTimeout(() => {
+        view.floodRenderTimer = null;
+        renderColdStartView(view);
+      }, ms);
+      view.floodRenderTimer.unref?.();
+    }
+    return;
+  }
   if (view.rendering) { view.renderAgain = true; return view.rendering; }
   view.rendering = (async () => {
     try {
@@ -1134,15 +1267,32 @@ async function synthesizeSpeech(input, tts, opts = {}) {
 }
 
 async function sendVoiceNote(chatId, audioBuffer, opts = {}) {
+  if (tgFloodRemainingMs() > 0) throw tgFloodError(Math.ceil(tgFloodRemainingMs() / 1000));
   const filename = opts.filename || 'reply.mp3';
   const mime = opts.mime || 'audio/mpeg';
-  const form = new FormData();
-  form.append('chat_id', String(chatId));
-  form.append('voice', new Blob([audioBuffer], { type: mime }), filename);
-  const res = await fetchWithTimeout(`${API_BASE}/sendVoice`, { method: 'POST', body: form }, 60000);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || !data.ok) throw new Error(`sendVoice failed: ${data.description || `HTTP ${res.status}`}`);
-  return data.result;
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    form.append('voice', new Blob([audioBuffer], { type: mime }), filename);
+    const res = await fetchWithTimeout(`${API_BASE}/sendVoice`, { method: 'POST', body: form }, 60000);
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.ok) return data.result;
+    if (data.error_code === 429) {
+      const retryAfter = data.parameters && data.parameters.retry_after;
+      noteTelegramFlood(retryAfter);
+      const err = new Error(`sendVoice failed: ${data.description || `HTTP ${res.status}`}`);
+      err.code = 429;
+      err.retryAfter = retryAfter;
+      lastErr = err;
+      const waitMs = ((Number(retryAfter) || 1) * 1000) + 200;
+      if (waitMs > TG_MAX_INLINE_RETRY_MS) throw err;
+      await sleep(waitMs);
+      continue;
+    }
+    throw new Error(`sendVoice failed: ${data.description || `HTTP ${res.status}`}`);
+  }
+  throw lastErr;
 }
 
 // Split speakable text into ordered voice-note chunks. Chunks are cut at
@@ -1226,7 +1376,12 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
   const deliverFullText = async () => {
     if (fullTextDelivered) return;
     fullTextDelivered = true;
-    await deliverResponse(chatId, placeholderId, finalText);
+    try {
+      await deliverResponse(chatId, placeholderId, finalText);
+    } catch (e) {
+      if (e && e.code === 429) queuePendingReply(chatId, finalText, placeholderId);
+      else logErr('reply delivery failed:', e.message);
+    }
   };
   let placeholderDeleted = false;
   if (voiceOn && speakable.length) {
@@ -1590,7 +1745,7 @@ async function runPrompt(chatId, text, opts = {}) {
       const ph = await sendMessageWithRetry(key, '⏳ Working…');
       run.placeholderId = ph.message_id;
     } catch (e) {
-      logErr('placeholder send failed:', e.message);
+      if (!e.floodGate) logErr('placeholder send failed:', e.message);
     }
 
     const tick = async () => {
@@ -1714,10 +1869,15 @@ async function runPrompt(chatId, text, opts = {}) {
     }
 
     if (finalText) {
-      if (run.voiceOriginated) {
-        await handleVoiceReply(key, run.placeholderId, finalText);
-      } else {
-        await deliverResponse(key, run.placeholderId, finalText);
+      try {
+        if (run.voiceOriginated) {
+          await handleVoiceReply(key, run.placeholderId, finalText);
+        } else {
+          await deliverResponse(key, run.placeholderId, finalText);
+        }
+      } catch (e) {
+        if (e && e.code === 429) queuePendingReply(key, finalText, run.placeholderId);
+        else logErr('final reply delivery failed:', e.message);
       }
       return;
     }
@@ -2146,6 +2306,7 @@ async function main() {
   process.on('unhandledRejection', (e) => logErr('unhandledRejection:', e));
   process.on('uncaughtException', (e) => logErr('uncaughtException:', e));
 
+  schedulePendingDrain();
   await pollLoop();
 }
 
@@ -2187,4 +2348,9 @@ export {
   getColdStartView,
   coldStartViewText,
   fmtColdElapsed,
+  tgFloodRemainingMs,
+  resetTelegramFloodGate,
+  queuePendingReply,
+  drainPendingReplies,
+  TG_MAX_INLINE_RETRY_MS,
 };

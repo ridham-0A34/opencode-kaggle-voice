@@ -77,6 +77,10 @@ const {
   finishColdStartView,
   getColdStartView,
   coldStartViewText,
+  state,
+  tgFloodRemainingMs,
+  resetTelegramFloodGate,
+  drainPendingReplies,
 } = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/opencode-telegram-bot.mjs')).href);
 
 const helper = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/kaggle-voice.mjs')).href);
@@ -368,6 +372,8 @@ function reset() {
   kaggleStatusHandler = null;
   kaggleSaveHandler = null;
   healthHandler = null;
+  if (typeof resetTelegramFloodGate === 'function') resetTelegramFloodGate();
+  if (state) state.pendingReplies = [];
   writeRemoteConfig({ username: 'testowner' });
 }
 
@@ -1501,6 +1507,47 @@ function reset() {
   process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_POLL_MS = '5';
   healthHandler = null;
   clearEnv();
+
+  // 74. Long Telegram 429 fails fast (no hours-long sleep), queues the reply, and drains it after the limit clears
+  reset();
+  writeFakeKaggleSession();
+  const origKaggle74 = config.voice.kaggle;
+  const origTts74 = config.voice.tts.provider;
+  config.voice.kaggle = { slug: 'testowner/test-voice' };
+  config.voice.tts.provider = 'kaggle';
+  const origFetch74 = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes('/sendVoice')) {
+      calls.push({ url: u, method: opts.method || 'GET', headers: opts.headers || {}, body: inspectBody(opts.body) });
+      return jsonResp({
+        ok: false,
+        error_code: 429,
+        description: 'Too Many Requests: retry after 7200',
+        parameters: { retry_after: 7200 },
+      }, 429);
+    }
+    return origFetch74(url, opts);
+  };
+  const t74 = Date.now();
+  await handleVoiceReply('740001', null, 'Fallback after rate limit.');
+  const elapsed74 = Date.now() - t74;
+  globalThis.fetch = origFetch74;
+  assert(elapsed74 < 1500, '74: long 429 fails fast without sleeping hours', `${elapsed74}ms`);
+  assert(tgFloodRemainingMs() > 0, '74: flood gate recorded from sendVoice 429', String(tgFloodRemainingMs()));
+  assert(Array.isArray(state.pendingReplies) && state.pendingReplies.length === 1, '74: reply queued for later delivery', JSON.stringify(state.pendingReplies));
+  assert(state.pendingReplies[0] && state.pendingReplies[0].text === 'Fallback after rate limit.', '74: queued text is the full reply', state.pendingReplies[0] && state.pendingReplies[0].text);
+  const msgBefore74 = callsContaining('/sendMessage').length;
+  await drainPendingReplies();
+  assert(callsContaining('/sendMessage').length === msgBefore74, '74: drain respects active flood gate (no network call)');
+  resetTelegramFloodGate();
+  await drainPendingReplies();
+  const drained74 = [...callsContaining('/sendMessage'), ...callsContaining('/editMessageText')].map((c) => c.body.raw || '').join('\n');
+  assert(drained74.includes('Fallback after rate limit.'), '74: queued reply delivered once gate clears', drained74);
+  assert(state.pendingReplies.length === 0, '74: pending queue cleared after drain', JSON.stringify(state.pendingReplies));
+  if (origKaggle74 === undefined) delete config.voice.kaggle; else config.voice.kaggle = origKaggle74;
+  config.voice.tts.provider = origTts74;
+  reset();
 
 // ---------- report ----------
   let pass = 0, fail = 0;
