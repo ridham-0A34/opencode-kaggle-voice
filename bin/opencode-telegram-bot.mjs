@@ -343,8 +343,9 @@ const MAX_VOICE_BYTES = 20 * 1024 * 1024; // Telegram cloud download limit
 
 // Voice-note chunking: split long speakable text into ordered chunks. Each
 // chunk targets ~VOICE_CHUNK_TARGET chars and never exceeds VOICE_CHUNK_MAX,
-// is cut at sentence/word boundaries (never mid-word), and the total is capped
-// at maxVoiceChars as before.
+// is cut at sentence/word boundaries (never mid-word). The whole reply is
+// voiced in order up to maxVoiceChars (default 12000); only text beyond that
+// cap is left unvoiced and delivered as text.
 const VOICE_CHUNK_TARGET = 300;
 const VOICE_CHUNK_MAX = 400;
 
@@ -510,7 +511,7 @@ function resolveVoiceConfig() {
   const vc = (config.voice && typeof config.voice === 'object') ? config.voice : {};
   const maxVoiceChars = (() => {
     const n = Number(vc.maxVoiceChars);
-    return Number.isFinite(n) && n > 0 ? n : 1200;
+    return Number.isFinite(n) && n > 0 ? n : 12000;
   })();
   return {
     enabled: vc.enabled !== false,
@@ -906,7 +907,7 @@ async function sendVoiceNote(chatId, audioBuffer, opts = {}) {
 // sentence boundaries (preferred) or word boundaries, never mid-word. Each
 // chunk targets ~VOICE_CHUNK_TARGET chars and never exceeds VOICE_CHUNK_MAX
 // unless a single token is longer than that. The total text is capped at
-// maxTotal (maxVoiceChars) as before.
+// maxTotal (maxVoiceChars; default 12000) to cap very long replies.
 function splitVoiceChunks(text, maxTotal) {
   const str = String(text ?? '');
   const cap = Number.isFinite(maxTotal) && maxTotal > 0 ? Math.min(str.length, maxTotal) : str.length;

@@ -44,7 +44,7 @@ Raw evidence files live under `~/.local/share/opencode-research/agent-task/` (se
 
 ## Chunking
 
-Long replies are split into sentence-boundary chunks (~300 char target, max 400 chars, never mid-word, total capped by `maxVoiceChars`) and sent as separate voice notes as soon as each chunk is ready, so the first audio note arrives early. For the 1140-char long reply (5 chunks), the first chunk was ready at 16.37 s versus 56.09 s for a single long TTS call — first audio ≈ 40 s earlier, at ≈ 9.5 s extra total synthesis overhead.
+Long replies are split into sentence-boundary chunks (~300 char target, max 400 chars, never mid-word, whole reply voiced up to `maxVoiceChars`, default 12000) and sent as separate voice notes as soon as each chunk is ready, so the first audio note arrives early. For the 1140-char long reply (5 chunks), the first chunk was ready at 16.37 s versus 56.09 s for a single long TTS call — first audio ≈ 40 s earlier, at ≈ 9.5 s extra total synthesis overhead.
 
 `/stop` cancels remaining chunks (no leftover voice notes and no full-text fallback after stop). If any chunk fails (TTS or send), chunking stops and the full reply text is sent once; the opt-in Kokoro HF Space fallback still applies per failing chunk.
 
@@ -95,3 +95,8 @@ Under `~/.local/share/opencode-research/agent-task/`:
 - **Tests:** JS mock `tests/voice-test.mjs` 221/221, `tests/kaggle-voice-extra-test.mjs` 26/26; `tests/kernel_service_test.py` 13 pass + 5 FastAPI endpoint tests skipped locally (no `fastapi`/`httpx` installed); new tunnel probe/verified-start tests pass.
 - **Deployed live:** private CPU kernel `mxffgamer/opencode-voice-v2` (latest kernel code, fp32 Kokoro) reached READY in 317 s; warm TTS short 6.55 s; warm STT 7.91 s with exact transcript match.
 - **Latency finding:** the Telegram chat was using a ~95.5 h session (~2,712 stored messages / ~23k sequence entries); recent model steps took 5–15 s each, and one interrupted tool call ran 1,108.8 s. After clearing the chat's `sessionId` (old session kept in DB), a fresh `opencode run --format json` on the same model replied in 5.88 s. Host helper/bot were updated and restarted; explicit text voice-reply requests now trigger bot-side TTS with a directive preventing manual model-side voice/Telegram tool sends.
+
+## 2026-12-30 follow-up: full long replies voiced
+
+- `maxVoiceChars` default raised 1200 → 12000 (live config set to 12000): replies up to 12k chars are now voiced completely in ~300–400 char chunks instead of stopping after the first 1200 chars (4–5 chunks). Text beyond 12000 chars still triggers the full-text fallback.
+- Regression test 69 verifies a 2090-char reply (> old 1200 cap) is synthesized across all chunks with no dropped sentences and no text fallback; `tests/voice-test.mjs` 229/229 pass.

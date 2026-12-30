@@ -137,7 +137,7 @@ Copy `config/telegram-bot.example.json` (installer copies it only if missing) an
 | Telegram `autoApprove` | default `false` (explicit `true` required for `--auto`); voice transcript echoed when off |
 | API keys | none required for Kaggle keyless path; Kokoro fallback opt-in and keyless |
 | Commands | `/voice on|off|status|name <voice>|speed <value>`; `/warm`; `/model` validates exact ref / shorthand (`hy4`) / unknown |
-| Telegram reply | long replies split into sentence-boundary chunks (~300 target, max 400 chars, never mid-word) sent as separate voice notes; `/stop` cancels remaining chunks; voice notes via `sendVoice` (OGG/Opus from kaggle; MP3 from other providers); text fallback |
+| Telegram reply | full replies voiced in sentence-boundary chunks (~300 target, max 400 chars, never mid-word) up to `maxVoiceChars` (default 12000, configurable); sent as separate voice notes in order; `/stop` cancels remaining chunks; voice notes via `sendVoice` (OGG/Opus from kaggle; MP3 from other providers); text fallback only when truncated beyond the cap or a chunk fails |
 | No telephony | correct |
 
 ## Repository tree
@@ -285,13 +285,13 @@ Kernel (`kernel_service.py`):
 ## Testing
 
 ```bash
-node tests/voice-test.mjs          # 221/221 pass
+node tests/voice-test.mjs          # 229/229 pass
 node tests/kaggle-voice-extra-test.mjs   # 26/26 pass
 node --check bin/kaggle-voice.mjs bin/opencode-telegram-bot.mjs tests/voice-test.mjs tests/kaggle-voice-extra-test.mjs
 python3 tests/kernel_service_test.py   # on Python 3.11+; install fastapi+httpx so endpoint tests are not skipped (18/18, 0 skipped; without fastapi/httpx: 13 pass, 5 skip)
 ```
 
-`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default/warning, opt-in Kokoro fallback, voice chunking + `/stop` cancellation + chunk-failure full-text fallback, `/voice name`/`speed`, `/warm`, final-answer-only JSON extraction, text voice-reply detection/directive, and permission-signal handling.
+`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default/warning, opt-in Kokoro fallback, full-reply voice chunking up to `maxVoiceChars` (default 12000) + `/stop` cancellation + chunk-failure/over-cap full-text fallback, `/voice name`/`speed`, `/warm`, final-answer-only JSON extraction, text voice-reply detection/directive, and permission-signal handling.
 
 `tests/kaggle-voice-extra-test.mjs` is isolated and mocks the same way; covers slug resolution (saved session, env, config, ListKernels discovery, zero-kernel error) and idle-timeout resolution/injection into the kernel source.
 

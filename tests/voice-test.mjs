@@ -22,7 +22,7 @@ fs.writeFileSync(TEST_CONFIG_PATH, JSON.stringify({
   voice: {
     enabled: true,
     replyWithVoice: true,
-    maxVoiceChars: 1200,
+    maxVoiceChars: 12000,
     replyTextAlso: false,
     stt: { provider: 'auto', apiKey: '', apiUrl: '', model: '', language: '' },
     tts: {
@@ -372,7 +372,12 @@ function reset() {
   const d = resolveVoiceConfig();
   assert(d.enabled === true, 'defaults: enabled true');
   assert(d.replyWithVoice === true, 'defaults: replyWithVoice true');
-  assert(d.maxVoiceChars === 1200, 'defaults: maxVoiceChars 1200');
+  assert(d.maxVoiceChars === 12000, 'defaults: maxVoiceChars 12000');
+  const savedMaxVoice25 = config.voice.maxVoiceChars;
+  delete config.voice.maxVoiceChars;
+  const dDefault = resolveVoiceConfig();
+  config.voice.maxVoiceChars = savedMaxVoice25;
+  assert(dDefault.maxVoiceChars === 12000, 'defaults: missing maxVoiceChars falls back to 12000', String(dDefault.maxVoiceChars));
   assert(d.replyTextAlso === false, 'defaults: replyTextAlso false');
   assert(d.stt && d.stt.provider === 'kaggle', 'defaults: stt auto -> kaggle (no keys)', d.stt ? d.stt.provider : 'null');
   const dtts = d.tts;
@@ -583,15 +588,17 @@ function reset() {
   assert(sm21.length === 0, 'handleVoiceReply no text when short and replyTextAlso false');
   clearEnv();
 
-  // 22. handleVoiceReply truncated -> text also delivered
+  // 22. handleVoiceReply truncated (> maxVoiceChars) -> text also delivered
   reset();
   process.env.OPENAI_API_KEY = 'sk-test';
-  const longText = 'x'.repeat(2000);
+  const longText = 'x'.repeat(13000);
   await handleVoiceReply(chatId, null, longText);
   const sv22 = callsContaining('/sendVoice');
   assert(sv22.length === 1, 'handleVoiceReply truncated still sends voice note');
   const sm22 = callsContaining('/sendMessage');
   assert(sm22.length >= 1, 'handleVoiceReply truncated delivers full text', sm22.length);
+  const sm22XCount = sm22.reduce((n, c) => n + ((String(c.body.raw || '').match(/x/g) || []).length), 0);
+  assert(sm22XCount >= 13000, 'handleVoiceReply truncated delivers the entire full text', String(sm22XCount));
   clearEnv();
 
   // 23. handleVoiceReply replyTextAlso true -> text also delivered
@@ -1360,6 +1367,24 @@ function reset() {
   assert(promptArg68.includes('do not call kaggle-voice or Telegram APIs'), '68: directive prevents manual tool sends');
   const sv68 = callsContaining('/sendVoice');
   assert(sv68.length === 1, '68: text voice request sends a synthesized voice note', String(sv68.length));
+  clearEnv();
+
+  // 69. Full long reply (> old 1200 cap, < 12000 default cap) is voiced entirely in chunks, with no truncation/text fallback
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const fullLongReply = Array.from({ length: 50 }, (_, i) => `Sentence number ${i + 1} carries unique marker.`).join(' ');
+  assert(fullLongReply.length > 1200 && fullLongReply.length < 12000, '69: fixture exceeds old cap and fits new cap', String(fullLongReply.length));
+  await handleVoiceReply(chatId, null, fullLongReply);
+  const sv69 = callsContaining('/sendVoice');
+  const sm69 = callsContaining('/sendMessage');
+  assert(sv69.length >= 4, '69: long reply voiced across multiple chunks', String(sv69.length));
+  assert(sm69.length === 0, '69: full voiced reply sends no fallback text', String(sm69.length));
+  const speechInputs69 = callsContaining('/audio/speech').map((c) => JSON.parse(c.body.raw).input);
+  assert(speechInputs69.every((s) => s.length > 0 && s.length <= 400), '69: every TTS chunk respects 400-char max', JSON.stringify(speechInputs69.map((s) => s.length)));
+  const normalizedSpoken69 = speechInputs69.join(' ').replace(/\s+/g, ' ').trim();
+  const normalizedExpected69 = fullLongReply.replace(/\s+/g, ' ').trim();
+  assert(normalizedSpoken69 === normalizedExpected69, '69: all sentences are synthesized with nothing dropped', `${normalizedSpoken69.length}/${normalizedExpected69.length}`);
+  assert(speechInputs69[speechInputs69.length - 1].includes('Sentence number 50'), '69: final sentence is present in the last chunk', speechInputs69[speechInputs69.length - 1]);
   clearEnv();
 
 // ---------- report ----------
