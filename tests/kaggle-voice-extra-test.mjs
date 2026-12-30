@@ -31,6 +31,7 @@ delete process.env.OPENCODE_KAGGLE_VOICE_DATASET;
 delete process.env.KAGGLE_VOICE_DATASET;
 delete process.env.OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS;
 delete process.env.KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS;
+process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_WAIT_MS = '0';
 
 const helper = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/kaggle-voice.mjs')).href);
 

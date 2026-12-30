@@ -6,6 +6,7 @@ CPU-only, keyless voice STT + TTS for the custom OpenCode Telegram bot, hosted o
 - **TTS:** kokoro-onnx `kokoro-v1.0.onnx` (fp32, ~325 MB) + `voices-v1.0.bin`, fallback order fp32 → int8 → fp16 (default voice `af_heart`, `en-us`); `KAGGLE_VOICE_KOKORO_MODEL` pins a model, `KAGGLE_VOICE_TTS_THREADS`/`TTS_THREADS` overrides thread count (default 2) — WAV → OGG/Opus via ffmpeg.
 - **Transport:** private Kaggle kernel (FastAPI/uvicorn, `enableGpu=false`, `enableTpu=false`, internet on) exposed through a Serveo SSH tunnel. Because Serveo drops single HTTP responses over ~5 s, STT/TTS use an **async job pattern**: `POST /stt|/tts` returns `202 {job_id}` immediately; the host polls `GET /jobs/{id}` and fetches audio from `GET /jobs/{id}/audio`.
 - **No API keys required.** The Telegram bot auto-resolves to the Kaggle kernel when no provider keys are configured; OpenAI/Groq/ElevenLabs/Deepgram remain available when keyed, and an opt-in public Kokoro HF Space fallback exists (default off; see privacy note). `/health` also returns `voices` (array of 54 voice names), `voices_count`, `tts_threads`.
+- **Cold-start live view:** when the idle-shut-down Kaggle kernel has to cold-start (or the voice tunnel is reconnecting), the bot keeps one Telegram message updated in place with a 5-step checklist (`Launch Kaggle kernel` → `Install packages` → `Load speech models` → `Open voice tunnel` → `Verify voice API`), percent, progress bar, and elapsed time. It finishes as `✅ Voice engine ready in m:ss` (auto-deleted after 10 s) or a failure message with the error; `/warm` and `/voice status` expose the same view/state. TTS replies, STT voice notes, and `/warm` all show it.
 - **Safe defaults:** Telegram `autoApprove` defaults to `false`; kernel slug is configurable (no hardcoded username); health failures retry without stopping a running kernel; Serveo SSH host key is pinned; kernel self-exits when idle. No telephony.
 
 ## What it does
@@ -64,7 +65,7 @@ Known limitations:
 - **Serveo caps any single response at ~5 s** (empty-body 502 above that), so job polling is required; the host polls every ~0.75 s (STT deadline 300 s, TTS 240 s).
 - **Serveo is a third-party reverse proxy, not end-to-end private transport.** It terminates HTTPS, so it can observe decrypted API requests/responses (audio, text, bearer token). See [Security, privacy and terms](#security-privacy-and-terms).
 - **Models are not persistent across fresh kernel sessions by default.** Each cold start downloads Kokoro fp32 ONNX (`kokoro-v1.0.onnx`, ~325 MB) + `voices-v1.0.bin` (~28 MB) from the GitHub release and faster-whisper `base` from Hugging Face into `/kaggle/working/voice_models`, reused only while the kernel stays alive (`MODELS_PREEXISTING=0` observed on a fresh session). Optionally attach a Kaggle Dataset of model files so startup copies from `/kaggle/input` instead of downloading.
-- Kernel stops at its Kaggle session timeout (~12 h) and self-exits after idle (`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`, default 1800 s in kernel; configurable end-to-end); the next voice request cold-starts it.
+- Kernel stops at its Kaggle session timeout (~12 h) and self-exits after idle (`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`, default 1800 s in kernel; configurable end-to-end); the next voice request cold-starts it and shows the live cold-start view. If Kaggle reports the kernel alive (`RUNNING`) but the Serveo tunnel is temporarily unreachable, the helper waits up to 90 s (poll 4 s) for the kernel tunnel watchdog to reconnect, resyncing the tunnel URL from kernel logs, and shows a `Reconnecting voice engine…` view instead of failing mid-reply (`OPENCODE_KAGGLE_VOICE_RECOVERY_WAIT_MS` / `OPENCODE_KAGGLE_VOICE_RECOVERY_POLL_MS`; view tick/delete via `OPENCODE_TELEGRAM_COLD_VIEW_TICK_MS` / `OPENCODE_TELEGRAM_COLD_VIEW_DELETE_MS`).
 - TTS capped at 5000 chars; STT capped at 25 MB. Long answers fall back to text per existing bot logic.
 - Requires outbound SSH (Serveo) and internet on both host and kernel.
 - No telephony; no phone calls.
@@ -285,13 +286,13 @@ Kernel (`kernel_service.py`):
 ## Testing
 
 ```bash
-node tests/voice-test.mjs          # 229/229 pass
+node tests/voice-test.mjs          # 263/263 pass
 node tests/kaggle-voice-extra-test.mjs   # 26/26 pass
 node --check bin/kaggle-voice.mjs bin/opencode-telegram-bot.mjs tests/voice-test.mjs tests/kaggle-voice-extra-test.mjs
 python3 tests/kernel_service_test.py   # on Python 3.11+; install fastapi+httpx so endpoint tests are not skipped (18/18, 0 skipped; without fastapi/httpx: 13 pass, 5 skip)
 ```
 
-`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default/warning, opt-in Kokoro fallback, full-reply voice chunking up to `maxVoiceChars` (default 12000) + `/stop` cancellation + chunk-failure/over-cap full-text fallback, `/voice name`/`speed`, `/warm`, final-answer-only JSON extraction, text voice-reply detection/directive, and permission-signal handling.
+`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default/warning, opt-in Kokoro fallback, full-reply voice chunking up to `maxVoiceChars` (default 12000) + `/stop` cancellation + chunk-failure/over-cap full-text fallback, `/voice name`/`speed`, `/warm` with the live cold-start view, cold-start view rendering/finalize/error/reconnect states, helper progress events and setup-stage mapping, RUNNING-kernel tunnel recovery wait, final-answer-only JSON extraction, text voice-reply detection/directive, and permission-signal handling.
 
 `tests/kaggle-voice-extra-test.mjs` is isolated and mocks the same way; covers slug resolution (saved session, env, config, ListKernels discovery, zero-kernel error) and idle-timeout resolution/injection into the kernel source.
 

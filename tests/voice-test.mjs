@@ -43,6 +43,8 @@ process.env.OPENCODE_TELEGRAM_VOICE_HELPER = path.join(ROOT_DIR, 'bin/kaggle-voi
 process.env.OPENCODE_TELEGRAM_LAMEJS = path.join(ROOT_DIR, 'skills/telegram-voice/scripts/lamejs.js');
 process.env.OPENCODE_KAGGLE_VOICE_HEALTH_ATTEMPTS = '3';
 process.env.OPENCODE_KAGGLE_VOICE_HEALTH_RETRY_MS = '5';
+process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_WAIT_MS = '0';
+process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_POLL_MS = '5';
 delete process.env.OPENCODE_KAGGLE_VOICE_SLUG;
 delete process.env.KAGGLE_VOICE_SLUG;
 delete process.env.OPENCODE_KAGGLE_VOICE_DATASET;
@@ -70,6 +72,11 @@ const {
   handleEventLine,
   spawnChild,
   setSpawnChild,
+  startColdStartView,
+  updateColdStartView,
+  finishColdStartView,
+  getColdStartView,
+  coldStartViewText,
 } = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/opencode-telegram-bot.mjs')).href);
 
 const helper = await import(pathToFileURL(path.join(ROOT_DIR, 'bin/kaggle-voice.mjs')).href);
@@ -1062,10 +1069,12 @@ function reset() {
   kaggleStatusHandler = () => jsonResp({ status: 'RUNNING' });
   healthHandler = (u) => (u.includes(KAGGLE_API_BASE + '/health') ? jsonResp({ ok: true, kokoro_loaded: true, whisper_loaded: true }) : null);
   await handleCommand(chatId, 'warm', ''); // returns immediately; warming runs in background
-  assert(calls.some((c) => c.body.raw && c.body.raw.includes('Warming up the Kaggle voice kernel')), '/warm sends starting message', calls.map((c) => c.body.raw).join(' | '));
+  assert(calls.some((c) => c.body.raw && c.body.raw.includes('Cold-starting Kaggle voice engine')), '/warm starts the live cold-start view', calls.map((c) => c.body.raw).join(' | '));
   await new Promise((r) => setTimeout(r, 300)); // let the background warm complete
-  const sm54 = callsContaining('/sendMessage');
-  assert(sm54.some((c) => c.body.raw && c.body.raw.includes('warm and ready')), '/warm sends ready message', sm54.map((c) => c.body.raw).join(' | '));
+  const warmText54 = [...callsContaining('/sendMessage'), ...callsContaining('/editMessageText')].map((c) => c.body.raw || '').join(' | ');
+  assert(warmText54.includes('Voice engine ready'), '/warm view finalizes ready', warmText54);
+  assert(warmText54.includes('Open voice tunnel') && warmText54.includes('Verify voice API'), '/warm view is a staged cold-start checklist', warmText54);
+  assert(getColdStartView(chatId) === null, '/warm view clears from active map');
   assert(savedBody54 && savedBody54.slug === 'testowner/test-voice', '/warm starts kernel with configured slug', savedBody54 ? JSON.stringify(savedBody54) : 'none');
   assert(savedBody54 && Array.isArray(savedBody54.datasetDataSources) && savedBody54.datasetDataSources[0] === 'testowner/voice-models', '/warm passes configured dataset', JSON.stringify(savedBody54));
   assert(callsContaining('StopKernel').length === 0, '/warm does not stop kernels');
@@ -1081,8 +1090,8 @@ function reset() {
   kaggleSaveHandler = () => { throw new Error('kaggle api down'); };
   await handleCommand(chatId, 'warm', '');
   await new Promise((r) => setTimeout(r, 300));
-  const sm55 = callsContaining('/sendMessage');
-  assert(sm55.some((c) => c.body.raw && c.body.raw.includes('Voice warm failed')), '/warm reports error', sm55.map((c) => c.body.raw).join(' | '));
+  const warmErr55 = [...callsContaining('/sendMessage'), ...callsContaining('/editMessageText')].map((c) => c.body.raw || '').join(' | ');
+  assert(warmErr55.includes('Voice warm failed') && warmErr55.includes('cold-start failed'), '/warm reports error in the view', warmErr55);
   config.voice.kaggle = origKaggle55;
   clearEnv();
 
@@ -1385,6 +1394,112 @@ function reset() {
   const normalizedExpected69 = fullLongReply.replace(/\s+/g, ' ').trim();
   assert(normalizedSpoken69 === normalizedExpected69, '69: all sentences are synthesized with nothing dropped', `${normalizedSpoken69.length}/${normalizedExpected69.length}`);
   assert(speechInputs69[speechInputs69.length - 1].includes('Sentence number 50'), '69: final sentence is present in the last chunk', speechInputs69[speechInputs69.length - 1]);
+  clearEnv();
+
+  // 70. Cold-start live view renders stages, edits in place, handles ready/error/reconnect
+  reset();
+  const v70chat = '700001';
+  await startColdStartView(v70chat, { kind: 'cold', slug: 'owner/voice-v2' });
+  const v70send = callsContaining('/sendMessage').map((c) => c.body.raw || '').join('\n');
+  assert(v70send.includes('Cold-starting Kaggle voice engine') && v70send.includes('Launch Kaggle kernel') && v70send.includes('Open voice tunnel'), '70: initial cold-start view lists the staged checklist', v70send);
+  updateColdStartView(v70chat, { phase: 'setup', stage: 'loading_models', slug: 'owner/voice-v2' });
+  await new Promise((r) => setTimeout(r, 40));
+  const v70edit1 = lastEditText();
+  assert(v70edit1.includes('62%') && /🔄 Load speech models/.test(v70edit1), '70: loading_models stage updates the view in place', v70edit1);
+  assert(v70edit1.includes('✅ Launch Kaggle kernel') && v70edit1.includes('✅ Install packages'), '70: completed steps are checked', v70edit1);
+  updateColdStartView(v70chat, { phase: 'setup', stage: 'tunnel' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert(lastEditText().includes('76%') && /🔄 Open voice tunnel/.test(lastEditText()), '70: tunnel stage updates percent and active step', lastEditText());
+  await finishColdStartView(v70chat, true);
+  const v70ready = lastEditText();
+  assert(v70ready.includes('Voice engine ready in 0:0'), '70: ready finalizes the view with elapsed time', v70ready);
+  assert(getColdStartView(v70chat) === null, '70: finalized view is cleared from active map');
+  // error path
+  const v70errChat = '700002';
+  await startColdStartView(v70errChat, { kind: 'cold', slug: 'owner/voice-v2' });
+  await finishColdStartView(v70errChat, false, 'kaggle api down');
+  const v70err = lastEditText();
+  assert(v70err.includes('cold-start failed') && v70err.includes('kaggle api down'), '70: failure finalizes the view with the error detail', v70err);
+  assert(getColdStartView(v70errChat) === null, '70: failed view is cleared from active map');
+  // reconnect path (lazy start from progress event)
+  const v70rec = '700003';
+  updateColdStartView(v70rec, { phase: 'recovering', stage: 'reconnecting', slug: 'owner/voice-v2' });
+  await new Promise((r) => setTimeout(r, 40));
+  const recSend = callsContaining('/sendMessage').map((c) => c.body.raw || '').join('\n');
+  assert(recSend.includes('Reconnecting voice engine'), '70: reconnect progress lazily starts a reconnect view', recSend);
+  updateColdStartView(v70rec, { phase: 'reconnected', stage: 'reconnected', slug: 'owner/voice-v2' });
+  await new Promise((r) => setTimeout(r, 40));
+  assert(lastEditText().includes('Voice engine reconnected'), '70: reconnect completion finalizes the view', lastEditText());
+  const v70text = coldStartViewText({ startedAt: Date.now(), phase: 'active', kind: 'cold', stage: 'preparing', slug: 'x/y' });
+  assert(v70text.includes('5%') && v70text.includes('0:00 elapsed'), '70: view text includes percent and elapsed', v70text);
+  clearEnv();
+
+  // 71. Text-requested voice reply cold-starts Kaggle TTS with live progress view
+  reset();
+  const origKaggle71 = config.voice.kaggle;
+  const origStt71 = config.voice.stt.provider;
+  const origTts71 = config.voice.tts.provider;
+  config.voice.kaggle = { slug: 'testowner/test-voice' };
+  config.voice.stt.provider = 'kaggle';
+  config.voice.tts.provider = 'kaggle';
+  const c71 = '710001';
+  await handleVoiceReply(c71, null, 'Short answer.');
+  await new Promise((r) => setTimeout(r, 40));
+  const all71 = [...callsContaining('/sendMessage'), ...callsContaining('/editMessageText')].map((c) => c.body.raw || '').join('\n');
+  assert(all71.includes('Cold-starting Kaggle voice engine'), '71: TTS cold start shows the live view (previously silent)', all71.slice(0, 400));
+  assert(all71.includes('Verify voice API') && all71.includes('Voice engine ready'), '71: TTS cold-start view advances to ready', all71.slice(-400));
+  assert(callsContaining('/sendVoice').length === 1, '71: voice note still sent after cold start', String(callsContaining('/sendVoice').length));
+  assert(getColdStartView(c71) === null, '71: TTS cold-start view cleaned up after ready');
+  if (origKaggle71 === undefined) delete config.voice.kaggle; else config.voice.kaggle = origKaggle71;
+  config.voice.stt.provider = origStt71;
+  config.voice.tts.provider = origTts71;
+  clearEnv();
+
+  // 72. Helper emits cold-start progress stages (preparing/launching/verifying/ready)
+  reset();
+  process.env.OPENCODE_KAGGLE_VOICE_SLUG = 'testowner/test-voice';
+  const events72 = [];
+  let cold72 = 0;
+  const s72 = await helper.ensureVoiceSession({
+    onColdStart: async () => { cold72++; },
+    onProgress: (ev) => { events72.push(ev); },
+  });
+  assert(s72 && s72.token === 'faketoken', '72: helper cold start returns session', s72 && s72.token);
+  assert(cold72 === 1, '72: onColdStart still invoked once', String(cold72));
+  assert(events72.some((e) => e.phase === 'preparing' && e.stage === 'preparing'), '72: emits preparing', JSON.stringify(events72.map((e) => e.phase)));
+  assert(events72.some((e) => e.phase === 'launching' && e.stage === 'queued'), '72: emits launching/queued', JSON.stringify(events72.map((e) => e.stage)));
+  assert(events72.some((e) => e.phase === 'verifying' && e.stage === 'verifying'), '72: emits verifying', JSON.stringify(events72.map((e) => e.phase)));
+  assert(events72.some((e) => e.phase === 'ready' && e.stage === 'ready'), '72: emits ready', JSON.stringify(events72.map((e) => e.phase)));
+  assert(helper.deriveSetupStage('RUNNING', '[setup] installing system packages (espeak-ng ffmpeg)') === 'installing_system', '72: stage system packages');
+  assert(helper.deriveSetupStage('RUNNING', '[setup] installing pip packages\n[setup] pip install x') === 'installing_packages', '72: stage pip packages');
+  assert(helper.deriveSetupStage('RUNNING', '[setup] kokoro-v1.0.onnx downloaded 123 bytes') === 'downloading_models', '72: stage model download');
+  assert(helper.deriveSetupStage('RUNNING', '[setup] loading kokoro-onnx + faster-whisper') === 'loading_models', '72: stage loading models');
+  assert(helper.deriveSetupStage('RUNNING', '[setup] starting serveo tunnel') === 'tunnel', '72: stage tunnel');
+  assert(helper.deriveSetupStage('QUEUED', '') === 'queued', '72: stage queued status');
+  delete process.env.OPENCODE_KAGGLE_VOICE_SLUG;
+  clearEnv();
+
+  // 73. RUNNING kernel + unreachable tunnel waits for recovery, emits reconnect progress, no relaunch
+  reset();
+  writeFakeKaggleSession();
+  process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_WAIT_MS = '300';
+  process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_POLL_MS = '10';
+  let healthCalls73 = 0;
+  healthHandler = (u) => {
+    if (!u.includes('/health')) return null;
+    healthCalls73++;
+    return healthCalls73 <= 5 ? jsonResp({ error: 'tunnel down' }, 502) : jsonResp({ ok: true });
+  };
+  const events73 = [];
+  const s73 = await helper.ensureVoiceSession({ onProgress: (ev) => { events73.push(ev); } });
+  assert(s73 && s73.token === 'faketoken', '73: recovery wait returns the existing session once healthy', s73 && s73.token);
+  assert(healthCalls73 >= 6, '73: health checked repeatedly while waiting', String(healthCalls73));
+  assert(events73.some((e) => e.phase === 'recovering' && e.stage === 'reconnecting'), '73: emits recovering progress', JSON.stringify(events73.map((e) => e.phase)));
+  assert(events73.some((e) => e.phase === 'reconnected'), '73: emits reconnected progress', JSON.stringify(events73.map((e) => e.phase)));
+  assert(callsContaining('SaveKernel').length === 0 && callsContaining('StopKernel').length === 0, '73: recovery wait does not relaunch or stop kernel');
+  process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_WAIT_MS = '0';
+  process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_POLL_MS = '5';
+  healthHandler = null;
   clearEnv();
 
 // ---------- report ----------

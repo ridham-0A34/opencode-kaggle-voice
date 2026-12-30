@@ -61,6 +61,50 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Single-flight cold-start / recovery lock.
 let ensureFlight = null;
+let ensureFlightState = null;
+
+// When an existing kernel reports a live status (e.g. RUNNING) but the Serveo
+// tunnel is temporarily unreachable, wait briefly for the in-kernel tunnel
+// watchdog to reconnect instead of failing mid-reply. Override in tests with
+// OPENCODE_KAGGLE_VOICE_RECOVERY_WAIT_MS=0.
+function resolveRecoveryWaitMs() {
+  const raw = process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_WAIT_MS;
+  const n = raw === undefined ? 90000 : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 90000;
+}
+function resolveRecoveryPollMs() {
+  const raw = process.env.OPENCODE_KAGGLE_VOICE_RECOVERY_POLL_MS;
+  const n = raw === undefined ? 4000 : Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 4000;
+}
+
+function emitProgressTo(state, ev) {
+  if (!state) return Promise.resolve();
+  const event = { at: new Date().toISOString(), ...ev };
+  state.lastEvent = event;
+  const tasks = [];
+  for (const fn of Array.from(state.listeners)) {
+    try {
+      const r = fn(event);
+      if (r && typeof r.then === 'function') tasks.push(Promise.resolve(r).catch(() => {}));
+    } catch {}
+  }
+  return tasks.length ? Promise.all(tasks).then(() => undefined) : Promise.resolve();
+}
+
+// Map boot log lines to user-visible cold-start stages (later stages win).
+function deriveSetupStage(status, text) {
+  const st = String(status || '').toUpperCase();
+  const t = String(text || '');
+  if (/\[setup\]\s+starting serveo tunnel/.test(t)) return 'tunnel';
+  if (/\[setup\]\s+loading kokoro-onnx \+ faster-whisper/.test(t)) return 'loading_models';
+  if (/\[setup\]\s+(?:kokoro-v1\.0(?:\.\w+)?\.onnx|voices-v1\.0\.bin) downloaded/.test(t)) return 'downloading_models';
+  if (/\[setup\]\s+installing pip packages|\[setup\]\s+pip install/.test(t)) return 'installing_packages';
+  if (/\[setup\]\s+installing system packages|\[setup\]\s+apt install/.test(t)) return 'installing_system';
+  if (/\[setup\]/.test(t)) return 'setup';
+  if (st === 'QUEUED') return 'queued';
+  return st ? 'starting' : 'launching';
+}
 
 function loadSession() {
   try { return JSON.parse(fs.readFileSync(SESSION_FILE, 'utf8')); } catch { return null; }
@@ -461,7 +505,12 @@ async function waitForMarkers(ref, timeoutMs) {
   throw new Error(`Timed out waiting for voice READY markers after ${Math.round(timeoutMs/1000)}s`);
 }
 
-async function cmdStart(opts) {
+async function cmdStart(opts, onProgress) {
+  const progressStart = Date.now();
+  const emit = async (ev) => {
+    if (typeof onProgress !== 'function') return;
+    try { await onProgress({ elapsedMs: Date.now() - progressStart, ...ev }); } catch {}
+  };
   let source = fs.readFileSync(KERNEL_SRC, 'utf8');
   const idleSeconds = resolveIdleTimeoutSeconds(opts);
   if (idleSeconds !== null) {
@@ -481,6 +530,7 @@ async function cmdStart(opts) {
     ? String(opts.flags.dataset).trim().replace(/^\/+|\/+$/g, '')
     : configuredDataset();
 
+  await emit({ phase: 'preparing', stage: 'preparing', slug: ref });
   console.log(`[kaggle-voice] pushing private CPU kernel -> ${ref} (internet enabled)`);
   const body = {
     slug: ref,
@@ -512,10 +562,12 @@ async function cmdStart(opts) {
     console.error(`[kaggle-voice] SaveKernel rejected source(s): ${rejected.join(', ')}; continuing without them`);
   }
   console.log(`[kaggle-voice] saved version ${res.versionNumber || '?'}: ${res.url || ref}`);
+  await emit({ phase: 'launching', stage: 'queued', slug: ref, version: res.versionNumber || null });
 
   const waitSec = Number(opts.flags['start-timeout'] || 900);
   const start = Date.now();
   let lastStatus = '';
+  let lastStage = '';
   let text = '';
   let markers = {};
 
@@ -533,6 +585,18 @@ async function cmdStart(opts) {
       text = log.text || text;
       markers = parseMarkers(text);
     } catch {}
+    const stage = markers.READY && markers.VOICE_API_URL && markers.VOICE_API_TOKEN
+      ? 'verifying'
+      : deriveSetupStage(status, text);
+    if (stage !== lastStage) {
+      lastStage = stage;
+      await emit({
+        phase: stage === 'verifying' ? 'verifying' : 'setup',
+        stage,
+        slug: ref,
+        status,
+      });
+    }
     if (markers.READY && markers.VOICE_API_URL && markers.VOICE_API_TOKEN) {
       const session = {
         slug: ref,
@@ -556,6 +620,14 @@ async function cmdStart(opts) {
       console.log('Auth token: stored locally (hidden)');
       console.log(`Models preexisting: ${markers.MODELS_PREEXISTING || '0'}`);
       console.log(`Kokoro model: ${markers.KOKORO_MODEL || '-'}`);
+      await emit({
+        phase: 'ready',
+        stage: 'ready',
+        slug: ref,
+        status: lastStatus || 'RUNNING',
+        modelsPreexisting: markers.MODELS_PREEXISTING || '0',
+        kokoroModel: markers.KOKORO_MODEL || '',
+      });
       return;
     }
     if (isTerminalFail(status)) {
@@ -645,7 +717,7 @@ async function cmdLogs(opts) {
 
 // ---------- Library exports ----------
 
-async function recoverExistingSession(existing, opts = {}) {
+async function recoverExistingSession(existing, opts = {}, emit = () => Promise.resolve()) {
   const retryOpts = { attempts: opts.healthAttempts, baseMs: opts.retryBaseMs };
   if (await healthCheckWithRetry(existing, retryOpts)) return { session: existing };
   // Unhealthy: try refreshing tunnel URL/token markers from the kernel log
@@ -669,14 +741,52 @@ async function recoverExistingSession(existing, opts = {}) {
     console.error(`[kaggle-voice] kernel ${existing.slug} is ${status}; relaunching`);
     return { dead: true, slug: existing.slug, status };
   }
-  // Kernel is alive/starting but the API is not reachable: resync once more, then give up
-  // without stopping or relaunching the kernel.
-  try {
-    const again = await syncSession();
-    if (again && await healthCheckWithRetry(again, retryOpts)) return { session: again };
-  } catch {}
+  // Kernel is alive/starting but the API is not reachable: the tunnel
+  // supervisor inside the kernel may be mid-reconnect. Wait briefly, resyncing
+  // fresh tunnel markers from the logs, without stopping or relaunching the
+  // kernel. If Kaggle reports the kernel dead in the meantime, relaunch it.
+  const waitMs = resolveRecoveryWaitMs();
+  const pollMs = resolveRecoveryPollMs();
+  const started = Date.now();
+  let currentStatus = status;
+  while (true) {
+    const elapsedMs = Date.now() - started;
+    await emit({
+      phase: 'recovering',
+      stage: 'reconnecting',
+      slug: existing.slug,
+      status: currentStatus,
+      elapsedMs,
+      waitMs,
+    });
+    try {
+      const again = await syncSession();
+      if (again && await healthCheckWithRetry(again, { attempts: 1, baseMs: 1000 })) {
+        await emit({
+          phase: 'reconnected',
+          stage: 'reconnected',
+          slug: existing.slug,
+          status: currentStatus,
+          elapsedMs: Date.now() - started,
+        });
+        return { session: again };
+      }
+    } catch {}
+    const left = waitMs - (Date.now() - started);
+    if (left <= 0) break;
+    await sleep(Math.min(pollMs, left));
+    const st2 = await fetchStatusWithRetry(existing.slug, { ...retryOpts, attempts: 1 });
+    if (st2.ok) {
+      const s2 = String((st2.data && st2.data.status) || '').trim().toUpperCase();
+      if (s2) currentStatus = s2;
+      if (isDeadKernelStatus(currentStatus)) {
+        console.error(`[kaggle-voice] kernel ${existing.slug} is ${currentStatus}; relaunching`);
+        return { dead: true, slug: existing.slug, status: currentStatus };
+      }
+    }
+  }
   throw new Error(
-    `Kaggle kernel ${existing.slug} reports status=${status || 'unknown'} but the voice API is unreachable. ` +
+    `Kaggle kernel ${existing.slug} reports status=${currentStatus || 'unknown'} but the voice API is unreachable. ` +
     'Not stopping or restarting the kernel; try: kaggle-voice sync, then kaggle-voice status/logs'
   );
 }
@@ -702,8 +812,23 @@ function explicitDataset(opts = {}) {
 }
 
 async function ensureVoiceSession(opts = {}) {
-  if (ensureFlight) return ensureFlight;
-  ensureFlight = (async () => {
+  const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : null;
+  if (ensureFlight) {
+    const st = ensureFlightState;
+    if (onProgress && st) {
+      st.listeners.add(onProgress);
+      if (st.lastEvent) {
+        try { await onProgress({ ...st.lastEvent, joined: true }); } catch {}
+      }
+    }
+    try { return await ensureFlight; }
+    finally { if (onProgress && st) st.listeners.delete(onProgress); }
+  }
+  const state = { listeners: new Set(), lastEvent: null };
+  if (onProgress) state.listeners.add(onProgress);
+  ensureFlightState = state;
+  const emit = (ev) => emitProgressTo(state, ev);
+  const flight = (async () => {
     try {
       const onColdStart = opts.onColdStart;
       const wantSlug = desiredSlug(opts);
@@ -717,7 +842,7 @@ async function ensureVoiceSession(opts = {}) {
       }
       let launchSlug = wantSlug;
       if (existing && existing.slug) {
-        const rec = await recoverExistingSession(existing, opts);
+        const rec = await recoverExistingSession(existing, opts, emit);
         if (rec.session) return rec.session;
         launchSlug = launchSlug || rec.slug || existing.slug;
         try { await cmdStop({ flags: { slug: rec.slug || existing.slug } }); } catch {}
@@ -731,7 +856,7 @@ async function ensureVoiceSession(opts = {}) {
       if (opts.flags && opts.flags['idle-timeout'] !== undefined && opts.flags['idle-timeout'] !== true) {
         flags['idle-timeout'] = opts.flags['idle-timeout'];
       }
-      await cmdStart({ flags });
+      await cmdStart({ flags }, emit);
       const session = loadSession();
       if (!session || !session.apiUrl || !session.token) {
         throw new Error('Voice session start failed: no session saved.');
@@ -739,9 +864,11 @@ async function ensureVoiceSession(opts = {}) {
       return session;
     } finally {
       ensureFlight = null;
+      ensureFlightState = null;
     }
   })();
-  return await ensureFlight;
+  ensureFlight = flight;
+  return await flight;
 }
 
 async function quickFetch(session, path, opts = {}, timeoutMs = 12000) {
@@ -780,8 +907,8 @@ async function pollJob(session, jobId, deadlineMs, intervalMs = 750) {
   throw new Error(`job ${jobId} did not complete before deadline`);
 }
 
-async function voiceStt(buffer, filename, { language, mime, onColdStart, slug, dataset } = {}) {
-  let session = await ensureVoiceSession({ onColdStart, slug, dataset });
+async function voiceStt(buffer, filename, { language, mime, onColdStart, onProgress, slug, dataset } = {}) {
+  let session = await ensureVoiceSession({ onColdStart, onProgress, slug, dataset });
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -817,8 +944,8 @@ async function voiceStt(buffer, filename, { language, mime, onColdStart, slug, d
   throw lastErr;
 }
 
-async function voiceTts(text, { voice, speed, lang, format, onColdStart, slug, dataset } = {}) {
-  let session = await ensureVoiceSession({ onColdStart, slug, dataset });
+async function voiceTts(text, { voice, speed, lang, format, onColdStart, onProgress, slug, dataset } = {}) {
+  let session = await ensureVoiceSession({ onColdStart, onProgress, slug, dataset });
   const body = JSON.stringify({ text, voice, speed, lang, format: format || 'ogg' });
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -989,6 +1116,9 @@ export {
   saveSession,
   resolveKernelSlug,
   resolveIdleTimeoutSeconds,
+  resolveRecoveryWaitMs,
+  resolveRecoveryPollMs,
+  deriveSetupStage,
   normalizeKernelSlug,
   isDeadKernelStatus,
   TOKEN_FILE,

@@ -74,7 +74,7 @@ Commands:
 /model [provider/model | reset] — show or set the model
 /cd [path] — show or change the working directory (starts a new session)
 /voice [on|off|status|name <voice>|speed <value>] — voice replies settings
-/warm — warm up the Kaggle voice kernel before first use
+/warm — warm up the Kaggle voice kernel (live cold-start progress view)
 
 Everything runs on this device through OpenCode.`;
 
@@ -316,6 +316,243 @@ async function deliverResponse(chatId, placeholderId, text) {
       await sendOne(chatId, chunk);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Kaggle voice cold-start / reconnect live view
+// ---------------------------------------------------------------------------
+// While the private Kaggle voice kernel cold-starts (or reconnects after a
+// tunnel refresh), one status message per chat is edited in place with a step
+// checklist, progress bar and elapsed time. Progress events come from the
+// helper's onProgress hook; a background ticker keeps elapsed time fresh.
+const COLD_START_STEPS = [
+  { key: 'launch', label: 'Launch Kaggle kernel' },
+  { key: 'packages', label: 'Install packages' },
+  { key: 'models', label: 'Load speech models' },
+  { key: 'tunnel', label: 'Open voice tunnel' },
+  { key: 'verify', label: 'Verify voice API' },
+];
+const COLD_START_STAGE_INFO = {
+  preparing: { step: 0, pct: 5 },
+  launching: { step: 0, pct: 8 },
+  queued: { step: 0, pct: 10 },
+  starting: { step: 0, pct: 15 },
+  installing_system: { step: 1, pct: 25 },
+  setup: { step: 1, pct: 30 },
+  installing_packages: { step: 1, pct: 40 },
+  downloading_models: { step: 2, pct: 50 },
+  loading_models: { step: 2, pct: 62 },
+  tunnel: { step: 3, pct: 76 },
+  verifying: { step: 4, pct: 92 },
+  ready: { step: 5, pct: 100 },
+};
+function envNumber(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+const COLD_VIEW_TICK_MS = Math.max(1000, envNumber('OPENCODE_TELEGRAM_COLD_VIEW_TICK_MS', 5000));
+const COLD_VIEW_READY_DELETE_MS = envNumber('OPENCODE_TELEGRAM_COLD_VIEW_DELETE_MS', 10000);
+
+const coldStartViews = new Map(); // chatId -> active view
+
+function fmtColdElapsed(ms) {
+  const total = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+  const m = Math.floor(total / 60);
+  const s = String(total % 60).padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function coldProgressBar(pct) {
+  const filled = Math.max(0, Math.min(10, Math.round(Number(pct || 0) / 10)));
+  return '▰'.repeat(filled) + '▱'.repeat(10 - filled);
+}
+
+function coldStartViewText(view) {
+  const elapsedMs = Date.now() - view.startedAt;
+  const elapsed = fmtColdElapsed(elapsedMs);
+  if (view.phase === 'error') {
+    const detail = truncate(redact(String(view.error || 'Unknown error')), 500);
+    const what = view.kind === 'reconnect' ? 'reconnect' : 'cold-start';
+    return `❌ Voice engine ${what} failed after ${elapsed}\n${detail}`;
+  }
+  if (view.phase === 'ready') {
+    const what = view.kind === 'reconnect' ? 'Voice engine reconnected' : 'Voice engine ready';
+    return `✅ ${what} in ${fmtColdElapsed(view.readyMs ?? elapsedMs)}`;
+  }
+  if (view.kind === 'reconnect') {
+    const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    const spinner = frames[Math.floor(elapsedMs / 1000) % frames.length];
+    const slugLine = view.slug ? `\n${view.slug}` : '';
+    return `🔄 Reconnecting voice engine… ${spinner}\nElapsed ${elapsed} · waiting for the voice tunnel to recover\n\nKaggle kernel is still running; no cold start needed.${slugLine}`;
+  }
+  const info = COLD_START_STAGE_INFO[view.stage] || COLD_START_STAGE_INFO.preparing;
+  const lines = [];
+  lines.push('⏳ Cold-starting Kaggle voice engine');
+  lines.push(`${info.pct}% · ${coldProgressBar(info.pct)} · ${elapsed} elapsed`);
+  lines.push('');
+  COLD_START_STEPS.forEach((step, i) => {
+    const icon = i < info.step ? '✅' : (i === info.step ? '🔄' : '⬜');
+    lines.push(`${icon} ${step.label}`);
+  });
+  lines.push('');
+  lines.push(view.slug ? `${view.slug} · usually ~2–3 min · updates every 5s` : 'usually ~2–3 min · updates every 5s');
+  return lines.join('\n');
+}
+
+function getColdStartView(chatId) {
+  return coldStartViews.get(String(chatId)) || null;
+}
+
+function scheduleColdViewCleanup(view, delayMs) {
+  if (!(delayMs > 0)) return;
+  const t = setTimeout(async () => {
+    if (!view.messageId) return;
+    try { await tg('deleteMessage', { chat_id: view.chatId, message_id: view.messageId }); } catch {}
+  }, delayMs);
+  t.unref?.();
+}
+
+async function renderColdStartView(view) {
+  if (!view || view.deleted) return;
+  if (view.rendering) { view.renderAgain = true; return view.rendering; }
+  view.rendering = (async () => {
+    try {
+      do {
+        view.renderAgain = false;
+        if (view.deleted) break;
+        const text = coldStartViewText(view);
+        if (text === view.lastText) continue;
+        if (!view.messageId) {
+          const sent = await sendMessageWithRetry(view.chatId, text, { disable_web_page_preview: true });
+          view.messageId = sent && sent.message_id ? sent.message_id : null;
+          view.lastText = text;
+          if (!view.messageId) break;
+        } else {
+          try {
+            await tg('editMessageText', {
+              chat_id: view.chatId,
+              message_id: view.messageId,
+              text,
+              disable_web_page_preview: true,
+            });
+          } catch (e) {
+            if (!/message is not modified/i.test(e.description || '')) throw e;
+          }
+          view.lastText = text;
+        }
+      } while (view.renderAgain && !view.deleted);
+    } catch (e) {
+      logErr('cold-start view render:', e.message);
+    } finally {
+      view.rendering = null;
+    }
+  })();
+  return view.rendering;
+}
+
+function startColdStartTicker(view) {
+  if (view.timer) clearInterval(view.timer);
+  view.timer = setInterval(() => {
+    if (view.deleted || view.phase === 'ready' || view.phase === 'error') return;
+    renderColdStartView(view);
+  }, COLD_VIEW_TICK_MS);
+  view.timer.unref?.();
+}
+
+async function startColdStartView(chatId, opts = {}) {
+  const key = String(chatId);
+  let view = coldStartViews.get(key);
+  if (view && view.phase === 'active') {
+    if (opts.slug && !view.slug) view.slug = opts.slug;
+    if (opts.kind === 'cold') view.kind = 'cold';
+    if (opts.stage && COLD_START_STAGE_INFO[opts.stage]) view.stage = opts.stage;
+    await renderColdStartView(view);
+    return view;
+  }
+  view = {
+    chatId: key,
+    messageId: null,
+    startedAt: Date.now(),
+    kind: opts.kind === 'reconnect' ? 'reconnect' : 'cold',
+    phase: 'active',
+    stage: opts.stage || (opts.kind === 'reconnect' ? 'reconnecting' : 'preparing'),
+    slug: opts.slug || '',
+    error: '',
+    readyMs: null,
+    timer: null,
+    rendering: null,
+    renderAgain: false,
+    lastText: '',
+    deleted: false,
+  };
+  coldStartViews.set(key, view);
+  startColdStartTicker(view);
+  await renderColdStartView(view);
+  return view;
+}
+
+function updateColdStartView(chatId, ev) {
+  if (!ev || typeof ev !== 'object') return;
+  const key = String(chatId);
+  const view = coldStartViews.get(key);
+  if (ev.phase === 'ready') {
+    if (view) void finishColdStartView(key, true);
+    return;
+  }
+  if (ev.phase === 'reconnected') {
+    if (view) void finishColdStartView(key, true, { reconnected: true });
+    return;
+  }
+  if (ev.phase === 'recovering') {
+    if (!view) {
+      void startColdStartView(key, { kind: 'reconnect', slug: ev.slug || '', stage: 'reconnecting' });
+      return;
+    }
+    if (view.phase === 'active') {
+      if (view.kind !== 'cold') {
+        view.kind = 'reconnect';
+        if (ev.slug) view.slug = ev.slug;
+      }
+      void renderColdStartView(view);
+    }
+    return;
+  }
+  if (['preparing', 'launching', 'queued', 'setup', 'verifying'].includes(ev.phase)) {
+    if (!view) {
+      void startColdStartView(key, { kind: 'cold', slug: ev.slug || '', stage: ev.stage || ev.phase });
+      return;
+    }
+    if (view.phase !== 'active') return;
+    let changed = false;
+    if (view.kind === 'reconnect') { view.kind = 'cold'; changed = true; }
+    if (ev.stage && COLD_START_STAGE_INFO[ev.stage] && view.stage !== ev.stage) { view.stage = ev.stage; changed = true; }
+    if (ev.slug && view.slug !== ev.slug) { view.slug = ev.slug; changed = true; }
+    if (changed) void renderColdStartView(view);
+  }
+}
+
+async function finishColdStartView(chatId, ok, detailOrOpts) {
+  const key = String(chatId);
+  const view = coldStartViews.get(key);
+  if (!view) return null;
+  if (view.phase !== 'active') return view;
+  if (view.timer) { clearInterval(view.timer); view.timer = null; }
+  if (ok) {
+    if (detailOrOpts && typeof detailOrOpts === 'object' && detailOrOpts.reconnected) view.kind = 'reconnect';
+    view.phase = 'ready';
+    view.readyMs = Date.now() - view.startedAt;
+    coldStartViews.delete(key);
+    await renderColdStartView(view);
+    scheduleColdViewCleanup(view, COLD_VIEW_READY_DELETE_MS);
+    return view;
+  }
+  view.phase = 'error';
+  view.error = typeof detailOrOpts === 'string' ? detailOrOpts : 'Unknown error';
+  coldStartViews.delete(key);
+  await renderColdStartView(view);
+  return view;
 }
 
 // ---------------------------------------------------------------------------
@@ -588,7 +825,7 @@ async function sttDeepgram(buffer, mimeType, stt) {
   return String(alt.transcript || '').trim();
 }
 
-async function transcribeVoiceBuffer(buffer, mimeType, vcfg, onColdStart) {
+async function transcribeVoiceBuffer(buffer, mimeType, vcfg, onColdStart, onProgress) {
   const stt = (vcfg && vcfg.stt) ? vcfg.stt : resolveVoiceConfig().stt;
   if (!stt) throw new Error('STT provider not configured');
   switch (stt.provider) {
@@ -599,7 +836,7 @@ async function transcribeVoiceBuffer(buffer, mimeType, vcfg, onColdStart) {
     case 'kaggle': {
       const slug = (vcfg && vcfg.kaggleSlug) || kaggleSlugSetting();
       const dataset = (vcfg && vcfg.kaggleDataset) || kaggleDatasetSetting();
-      const opts = { mime: mimeType, language: stt.language, onColdStart };
+      const opts = { mime: mimeType, language: stt.language, onColdStart, onProgress };
       if (slug) opts.slug = slug;
       if (dataset) opts.dataset = dataset;
       return (await voiceStt(buffer, 'voice.ogg', opts)).text;
@@ -646,10 +883,15 @@ async function handleVoiceMessage(chatId, msg) {
     return;
   }
   let transcript;
-  try { transcript = await transcribeVoiceBuffer(buffer, voice.mime_type || 'audio/ogg', vcfg, async () => {
-    await safeSend(chatId, KAGGLE_COLD_START_MSG);
-  }); } catch (e) {
+  const coldSlug = vcfg.kaggleSlug || '';
+  try {
+    transcript = await transcribeVoiceBuffer(buffer, voice.mime_type || 'audio/ogg', vcfg, async () => {
+      await startColdStartView(chatId, { kind: 'cold', slug: coldSlug });
+    }, (ev) => updateColdStartView(chatId, ev));
+    await finishColdStartView(chatId, true);
+  } catch (e) {
     logErr('voice transcription failed:', e.message);
+    await finishColdStartView(chatId, false, e && e.message ? e.message : String(e));
     await safeSend(chatId, '❌ Voice transcription failed. Please try again later.');
     return;
   }
@@ -990,13 +1232,18 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
   if (voiceOn && speakable.length) {
     const chunks = splitVoiceChunks(speakable, vcfg.maxVoiceChars);
     const tts = ttsForChat(vcfg.tts, cs);
+    const coldSlug = vcfg.kaggleSlug || '';
+    const onColdStart = async () => { await startColdStartView(chatId, { kind: 'cold', slug: coldSlug }); };
+    const onProgress = (ev) => updateColdStartView(chatId, ev);
     for (let i = 0; i < chunks.length; i++) {
       if (abortSignal && abortSignal.aborted) break;
       let audio = null;
       let viaKokoroFallback = false;
+      let chunkErr = null;
       try {
-        audio = await synthesizeSpeech(chunks[i], tts, { slug: vcfg.kaggleSlug, dataset: vcfg.kaggleDataset });
+        audio = await synthesizeSpeech(chunks[i], tts, { slug: vcfg.kaggleSlug, dataset: vcfg.kaggleDataset, onColdStart, onProgress });
       } catch (e) {
+        chunkErr = e;
         logErr(`voice chunk ${i + 1} failed:`, e.message);
         if (vcfg.tts.provider === 'kaggle' && vcfg.tts.kokoroFallback && !(abortSignal && abortSignal.aborted)) {
           try {
@@ -1015,6 +1262,9 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
             logErr(`voice chunk ${i + 1} Kokoro fallback failed:`, e2.message);
           }
         }
+        if (!audio) {
+          await finishColdStartView(chatId, false, chunkErr && chunkErr.message ? chunkErr.message : String(chunkErr));
+        }
       }
       if (abortSignal && abortSignal.aborted) break;
       if (audio) {
@@ -1022,6 +1272,7 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
           const isKaggle = vcfg.tts.provider === 'kaggle' && !viaKokoroFallback;
           await sendVoiceNote(chatId, audio, isKaggle ? { filename: 'reply.ogg', mime: 'audio/ogg' } : undefined);
           voiceSent = true;
+          await finishColdStartView(chatId, true);
           if (!placeholderDeleted && placeholderId) {
             try { await tg('deleteMessage', { chat_id: chatId, message_id: placeholderId }); } catch {}
             placeholderDeleted = true;
@@ -1257,26 +1508,30 @@ async function cmdWarm(chatId) {
     return;
   }
   try {
-    if (h.isVoiceWarm && h.isVoiceWarm()) {
+    const hc = await h.voiceHealth();
+    if (hc && hc.ok) {
       await safeSend(key, '🎙 Voice kernel already warm.');
       return;
     }
   } catch {}
   // Fire-and-forget: do not await, so polling is not blocked while the kernel
-  // cold-starts (which can take several minutes).
+  // cold-starts (which can take several minutes). The live view shows stages.
   (async () => {
+    const slug = vcfg.kaggleSlug || '';
     try {
-      await safeSend(key, '⏳ Warming up the Kaggle voice kernel…');
       await h.ensureVoiceSession({
         onColdStart: async () => {
-          try { await safeSend(key, '⏳ Cold-starting the Kaggle voice kernel (first run, may take a few minutes)…'); } catch {}
+          await startColdStartView(key, { kind: 'cold', slug });
         },
+        onProgress: (ev) => updateColdStartView(key, ev),
         slug: vcfg.kaggleSlug,
         dataset: vcfg.kaggleDataset,
       });
-      await safeSend(key, '🎙 Voice kernel is warm and ready.');
+      await finishColdStartView(key, true);
     } catch (e) {
-      await safeSend(key, `❌ Voice warm failed: ${e && e.message ? e.message : String(e)}`);
+      const msg = e && e.message ? e.message : String(e);
+      const view = await finishColdStartView(key, false, `Voice warm failed: ${msg}`);
+      if (!view) await safeSend(key, `❌ Voice warm failed: ${msg}`);
     }
   })();
 }
@@ -1707,6 +1962,18 @@ async function handleCommand(chatId, command, arg) {
       const voiceOn = vcfg.enabled && chatOn && !!tts;
       const defaultVoice = (tts && tts.voice) || '(default)';
       const defaultSpeed = (tts && tts.kokoro && Number.isFinite(tts.kokoro.speed)) ? tts.kokoro.speed : 1;
+      let kernelStatus = 'Kernel: unknown';
+      const activeView = getColdStartView(key);
+      if (activeView) {
+        const mode = activeView.kind === 'reconnect' ? 'reconnecting' : `cold-starting (${activeView.stage})`;
+        kernelStatus = `Kernel: ${mode} · ${fmtColdElapsed(Date.now() - activeView.startedAt)} elapsed`;
+      } else {
+        try {
+          const h = await loadVoiceHelper();
+          const hc = await h.voiceHealth();
+          kernelStatus = `Kernel: ${hc && hc.ok ? 'warm' : 'cold (cold-starts automatically on next voice use)'}`;
+        } catch {}
+      }
       const lines = [
         `🎙 Voice replies: ${voiceOn ? 'on' : 'off'}`,
         `Voice: ${cs.voiceName || defaultVoice}${cs.voiceName !== undefined ? ' (per-chat)' : ''}`,
@@ -1715,6 +1982,7 @@ async function handleCommand(chatId, command, arg) {
         `TTS: ${tts ? tts.provider + ' (configured)' : 'not configured'}`,
         `Max voice chars: ${vcfg.maxVoiceChars}`,
         `Send text too: ${vcfg.replyTextAlso ? 'yes' : 'no'}`,
+        kernelStatus,
       ];
       await safeSend(key, lines.join('\n'));
       return true;
@@ -1913,4 +2181,10 @@ export {
   wantsVoiceReply,
   shouldAutoApprove,
   autoApproveWarning,
+  startColdStartView,
+  updateColdStartView,
+  finishColdStartView,
+  getColdStartView,
+  coldStartViewText,
+  fmtColdElapsed,
 };
