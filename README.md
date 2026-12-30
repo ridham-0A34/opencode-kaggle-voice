@@ -10,7 +10,7 @@ CPU-only, keyless voice STT + TTS for the custom OpenCode Telegram bot, hosted o
 
 ## What it does
 
-Incoming Telegram voice note → bot transcribes it (STT) → transcript runs through the same OpenCode session/queue as a text message → agent's answer is synthesized (TTS) and sent back as a voice note (`/voice on`, default on when TTS is configured). With `autoApprove` off, the bot first echoes `🎙 Heard: …` so you can see the transcription, and OpenCode runs without `--auto`. All provider API keys are optional; with none configured, STT and TTS both run on the private Kaggle CPU kernel.
+Incoming Telegram voice note → bot transcribes it (STT) → transcript runs through the same OpenCode session/queue as a text message → agent's answer is synthesized (TTS) and sent back as a voice note (`/voice on`, default on when TTS is configured). With `autoApprove` off, the bot first echoes `🎙 Heard: …` so you can see the transcription, and OpenCode runs without `--auto`. All provider API keys are optional; with none configured, STT and TTS both run on the private Kaggle CPU kernel. Text messages that explicitly request a spoken reply (e.g. “explain everything in voice”, “send me a voice note”, “reply with a voice message”) are also answered with a synthesized voice note; plain status/fix messages that merely mention “voice” stay text replies.
 
 ## Architecture
 
@@ -42,6 +42,7 @@ kernel_service.py                         (Kaggle CPU kernel, Python 3.13)
   Auth: bearer token, constant-time compare; 401 otherwise
   Jobs: POST → 202 {job_id}; worker threads (default 2, TTS_THREADS override); GET /jobs/{id}; GET /jobs/{id}/audio
   Idle shutdown configurable end-to-end (kernel default 1800 s; `--idle-timeout`, env `OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`/`KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`, or bot config `voice.kaggle.idleTimeoutSeconds`; `/health` excluded; active jobs delay exit)
+  Tunnel watchdog: kernel probes the public tunnel `/health` every 15 s; 3 consecutive failures restart Serveo, and a new URL must pass the public health probe before being logged/emitted; startup tunnel is verified the same way
   Markers: VOICE_API_URL, VOICE_API_TOKEN, READY=1, MODELS_PREEXISTING, KOKORO_MODEL
         ▼
 Telegram sendVoice (OGG/Opus voice note) / plain text reply
@@ -284,17 +285,17 @@ Kernel (`kernel_service.py`):
 ## Testing
 
 ```bash
-node tests/voice-test.mjs          # 204/204 pass
+node tests/voice-test.mjs          # 221/221 pass
 node tests/kaggle-voice-extra-test.mjs   # 26/26 pass
 node --check bin/kaggle-voice.mjs bin/opencode-telegram-bot.mjs tests/voice-test.mjs tests/kaggle-voice-extra-test.mjs
-python3 tests/kernel_service_test.py   # on Python 3.11+; install fastapi+httpx so endpoint tests are not skipped (14/14, 0 skipped; baseline 11/11)
+python3 tests/kernel_service_test.py   # on Python 3.11+; install fastapi+httpx so endpoint tests are not skipped (18/18, 0 skipped; without fastapi/httpx: 13 pass, 5 skip)
 ```
 
-`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default/warning, opt-in Kokoro fallback, voice chunking + `/stop` cancellation + chunk-failure full-text fallback, `/voice name`/`speed`, `/warm`, final-answer-only JSON extraction, and permission-signal handling.
+`tests/voice-test.mjs` is isolated (temp config/session/state + Kaggle token fixture, mocked `fetch`; no live Kaggle/Telegram calls). It covers provider resolution, Telegram payloads, slug resolution, SaveKernel CPU-only/private/dataset/slug fields, health retries, resync, non-destructive errors, dead-kernel relaunch, `autoApprove` default/warning, opt-in Kokoro fallback, voice chunking + `/stop` cancellation + chunk-failure full-text fallback, `/voice name`/`speed`, `/warm`, final-answer-only JSON extraction, text voice-reply detection/directive, and permission-signal handling.
 
 `tests/kaggle-voice-extra-test.mjs` is isolated and mocks the same way; covers slug resolution (saved session, env, config, ListKernels discovery, zero-kernel error) and idle-timeout resolution/injection into the kernel source.
 
-`tests/kernel_service_test.py` covers pinned package specs, Serveo known_hosts + SSH options, auth/idle/job helpers, dataset asset discovery, and FastAPI endpoint validation. The Termux host has no Python; run it in a Python 3.11+ environment (e.g. a Kaggle CPU session) with `fastapi` + `httpx` installed so the endpoint tests are not skipped (14/14, 0 skipped; baseline 11/11).
+`tests/kernel_service_test.py` covers pinned package specs, Serveo known_hosts + SSH options, auth/idle/job helpers, dataset asset discovery, public tunnel health probing + verified tunnel-start retries, and FastAPI endpoint validation. Run it in a Python 3.11+ environment (e.g. a Kaggle CPU session) with `fastapi` + `httpx` installed so the endpoint tests are not skipped (18/18, 0 skipped; without `fastapi`/`httpx`, 13 pass and 5 endpoint tests skip).
 
 ## Security, privacy and terms
 
@@ -310,7 +311,7 @@ python3 tests/kernel_service_test.py   # on Python 3.11+; install fastapi+httpx 
 ## Troubleshooting
 
 - **Health check fails transiently:** the helper retries `/health` with exponential backoff (3 attempts, 500 ms base by default), then resyncs tunnel markers from kernel logs and checks Kaggle status. A `RUNNING` kernel is never stopped/relaunched automatically; a clear error suggests `kaggle-voice sync` / `status` / `logs`. Only terminal Kaggle statuses (`COMPLETE`, `ERROR`, `CANCELLED`, etc.) trigger a relaunch.
-- **Serveo reconnect/sync:** the kernel supervisor auto-restarts the tunnel and re-emits `VOICE_API_URL`. Run `kaggle-voice sync` to refresh a saved session's URL/token from the latest log markers; `kaggle-voice logs` shows the kernel log tail.
+- **Serveo reconnect/sync:** the kernel supervisor probes the public tunnel `/health` every 15 s; after 3 consecutive failures it restarts the tunnel, verifies the new URL with the public health probe, and re-emits `VOICE_API_URL`. Startup also verifies public health before logging `READY=1`. Run `kaggle-voice sync` to refresh a saved session's URL/token from the latest log markers; `kaggle-voice logs` shows the kernel log tail.
 - **`Host key verification failed`:** Serveo may have rotated its SSH host key. Verify the new fingerprint from Serveo's official docs, then update `SERVEO_HOST_KEY` / `SERVEO_HOST_KEY_FINGERPRINT` in `kernel_service.py` and redeploy.
 - **Slug error:** pass `--slug owner/slug`, set `OPENCODE_KAGGLE_VOICE_SLUG`, or set `voice.kaggle.slug` in the bot config. Invalid values must be `owner/slug`.
 - **Cold start / idle shutdown:** first request after idle takes minutes (~4.4 min LIVE with fp32); subsequent requests reuse the warm kernel until idle timeout (kernel default 1800 s; configurable end-to-end) or Kaggle session timeout (~12 h).

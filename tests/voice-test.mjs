@@ -61,6 +61,7 @@ const {
   saveState,
   resolveModelArg,
   toSpeakable,
+  wantsVoiceReply,
   config,
   runs,
   queues,
@@ -1312,6 +1313,54 @@ function reset() {
     queues.delete(s66Chat);
     clearEnv();
   }
+
+  // 67. Text prompts explicitly requesting a spoken reply trigger voice notes; status/fix prompts do not
+  reset();
+  const voiceCases = [
+    ['Explain everything in voice', true],
+    ['Please reply with a voice note', true],
+    ['Can you answer with a voice message?', true],
+    ['voice reply please', true],
+    ['Send me a voice note with the summary', true],
+    ['voice is not working', false],
+    ['Check voice is not working', false],
+    ['I ask voice message you are taking 20min', false],
+    ['voice message failed', false],
+    ['Please explain this in text', false],
+    ['Fix the voice service', false],
+    ["don't reply in voice", false],
+    ['How do I send a voice note in Telegram?', false],
+  ];
+  for (const [input, expected] of voiceCases) {
+    const got = wantsVoiceReply(input);
+    assert(got === expected, `67: wantsVoiceReply(${JSON.stringify(input)}) === ${expected}`, String(got));
+  }
+
+  // 68. runPrompt voiceRequestedByText passes a bot-handles-voice directive to OpenCode and sends the final answer as a voice note
+  reset();
+  process.env.OPENAI_API_KEY = 'sk-test';
+  const f68Chat = '123456789';
+  const origSpawn68 = spawnChild;
+  let capturedArgs68 = [];
+  try {
+    setSpawnChild((bin, args) => {
+      capturedArgs68 = args.slice();
+      return makeFakeChild({
+        lines: [JSON.stringify({ type: 'text', part: { id: 't1', text: 'Short voice answer.' } })],
+        exitCode: 0,
+      });
+    });
+    await runPrompt(f68Chat, 'Explain everything in voice', { voiceOriginated: true, voiceRequestedByText: true });
+  } finally {
+    setSpawnChild(origSpawn68);
+  }
+  const promptArg68 = capturedArgs68[capturedArgs68.length - 1];
+  assert(promptArg68.includes('[Voice reply requested:'), '68: text voice request gets bot-handles-voice directive', promptArg68);
+  assert(promptArg68.includes('Explain everything in voice'), '68: original text preserved after directive', promptArg68);
+  assert(promptArg68.includes('do not call kaggle-voice or Telegram APIs'), '68: directive prevents manual tool sends');
+  const sv68 = callsContaining('/sendVoice');
+  assert(sv68.length === 1, '68: text voice request sends a synthesized voice note', String(sv68.length));
+  clearEnv();
 
 // ---------- report ----------
   let pass = 0, fail = 0;

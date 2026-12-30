@@ -1067,6 +1067,20 @@ function getQueue(chatId) {
   return q;
 }
 
+// Detect an explicit request in a text message for a spoken reply (e.g.
+// "Explain everything in voice", "Send me a voice note"). Plain status/fix
+// messages that merely mention voice are not treated as voice-reply requests.
+function wantsVoiceReply(text) {
+  const s = String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  if (!s || s.length > 600) return false;
+  if (/\b(?:not working|doesn't work|does not work|didn't work|failed|failure|broken|fix|debug|issue|problem|error|slow|taking .*?(?:min|time)|delayed|stuck|why)\b/.test(s)) return false;
+  if (/\b(?:don't|do not|without|no)\b.{0,24}\bvoice\b/.test(s)) return false;
+  if (/^how\b/.test(s) && /\b(?:send|make|use|configure|set up|enable)\b/.test(s)) return false;
+  const explicitVoiceOutput = /\b(?:in|by)\s+voice\b|\bvoice\s+(?:note|message|reply|response|answer|audio)\b/.test(s);
+  if (!explicitVoiceOutput) return false;
+  return /\b(?:send|give|make|record|reply|respond|answer|explain|say|tell|read|want|need|like|please|ask|can you|could you|would you|let me hear)\b/.test(s);
+}
+
 function enqueueMessage(chatId, text, opts) {
   const key = String(chatId);
   const q = getQueue(key);
@@ -1279,6 +1293,9 @@ async function runPrompt(chatId, text, opts = {}) {
   const key = String(chatId);
   const cs = chatState(key);
   const voiceOriginated = opts.voiceOriginated === true;
+  const promptText = opts.voiceRequestedByText
+    ? `[Voice reply requested: the Telegram bot will synthesize your final plain-text answer into a voice note automatically. Answer in plain text and do not call kaggle-voice or Telegram APIs.]\n\n${text}`
+    : text;
 
   let cwd = cs.cwd || DEFAULT_CWD;
   try {
@@ -1353,7 +1370,7 @@ async function runPrompt(chatId, text, opts = {}) {
     if (model) args.push('--model', model);
     const agent = cs.agent || config.agent;
     if (agent) args.push('--agent', agent);
-    args.push('--', text);
+    args.push('--', promptText);
 
     let child;
     try {
@@ -1746,7 +1763,11 @@ async function handleUpdate(update) {
     }
   }
 
-  enqueueMessage(chatId, text);
+  if (wantsVoiceReply(text)) {
+    enqueueMessage(chatId, text, { voiceOriginated: true, voiceRequestedByText: true });
+  } else {
+    enqueueMessage(chatId, text);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1888,6 +1909,7 @@ export {
   handleVoiceReply,
   downloadVoiceFile,
   toSpeakable,
+  wantsVoiceReply,
   shouldAutoApprove,
   autoApproveWarning,
 };
