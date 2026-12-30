@@ -87,3 +87,11 @@ Under `~/.local/share/opencode-research/agent-task/`:
 - `opencode-reply-baseline.txt` — OpenCode reply baseline (before)
 - `opencode-reply-after.txt` — OpenCode reply after changes
 - `kernel-tests-after.txt` — kernel unit test run (14/14)
+
+## 2026-12-30 follow-up (live outage + response latency)
+
+- **Incident:** the live Serveo URL returned HTTP 502 while the Kaggle SSH tunnel process still appeared alive; the old kernel supervisor only restarted on process exit, so the dead route persisted. The host helper correctly refused to relaunch a `RUNNING` kernel and could not reach the API.
+- **Fix:** `kernel_service.py` now probes the public tunnel `/health` every 15 s; after 3 consecutive failures it restarts Serveo, and a new URL must pass the public health probe before it is logged/emitted (`VOICE_API_URL`). Startup tunnel creation is verified the same way before `READY=1`.
+- **Tests:** JS mock `tests/voice-test.mjs` 221/221, `tests/kaggle-voice-extra-test.mjs` 26/26; `tests/kernel_service_test.py` 13 pass + 5 FastAPI endpoint tests skipped locally (no `fastapi`/`httpx` installed); new tunnel probe/verified-start tests pass.
+- **Deployed live:** private CPU kernel `mxffgamer/opencode-voice-v2` (latest kernel code, fp32 Kokoro) reached READY in 317 s; warm TTS short 6.55 s; warm STT 7.91 s with exact transcript match.
+- **Latency finding:** the Telegram chat was using a ~95.5 h session (~2,712 stored messages / ~23k sequence entries); recent model steps took 5–15 s each, and one interrupted tool call ran 1,108.8 s. After clearing the chat's `sessionId` (old session kept in DB), a fresh `opencode run --format json` on the same model replied in 5.88 s. Host helper/bot were updated and restarted; explicit text voice-reply requests now trigger bot-side TTS with a directive preventing manual model-side voice/Telegram tool sends.
