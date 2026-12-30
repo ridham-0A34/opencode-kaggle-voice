@@ -30,6 +30,7 @@ and privacy policy. This is not end-to-end private transport.
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -39,6 +40,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -353,9 +356,50 @@ class Tunnel:
 
 TOKEN = secrets.token_hex(32)
 
+# Periodically verify the public tunnel URL from inside the kernel so a stale
+# Serveo route (HTTP 502 while the SSH process still looks alive) triggers a
+# reconnect instead of silently breaking voice requests.
+TUNNEL_PROBE_INTERVAL_SECONDS = float(
+    os.environ.get("KAGGLE_VOICE_TUNNEL_PROBE_INTERVAL", "15") or "15"
+)
+TUNNEL_PROBE_FAILURES = max(1, int(
+    os.environ.get("KAGGLE_VOICE_TUNNEL_PROBE_FAILURES", "3") or "3"
+))
+
 
 def constant_time_compare(a, b):
     return hashlib.sha256(str(a or "").encode()).digest() == hashlib.sha256(str(b or "").encode()).digest()
+
+
+def probe_public_health(url, timeout=8):
+    """End-to-end check that the public tunnel URL reaches this API."""
+    if not url:
+        return False, "no url"
+    req = urllib.request.Request(
+        str(url).rstrip("/") + "/health",
+        headers={
+            "Authorization": f"Bearer {TOKEN}",
+            "User-Agent": "kaggle-voice-health-probe",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            status = getattr(res, "status", None) or res.getcode()
+            body = res.read(4096)
+        if status != 200:
+            return False, f"HTTP {status}"
+        data = json.loads(body.decode("utf-8", "replace"))
+        if isinstance(data, dict) and data.get("ok") is True:
+            return True, "ok"
+        return False, "unexpected health payload"
+    except urllib.error.HTTPError as e:
+        try:
+            e.close()
+        except Exception:
+            pass
+        return False, f"HTTP {e.code}"
+    except Exception as e:
+        return False, type(e).__name__
 
 
 # ---------- Jobs (async) ----------
@@ -618,23 +662,66 @@ def build_app(state):
     return app
 
 
-async def supervise_tunnel(tunnel):
-    last_url = None
+async def _wait_for_public_health(url, timeout):
+    deadline = time.time() + max(0, timeout)
+    reason = "not checked"
     while True:
-        await asyncio.sleep(8)
-        if not tunnel.alive():
+        ok, reason = await asyncio.to_thread(probe_public_health, url)
+        if ok:
+            return True, reason
+        if time.time() >= deadline:
+            return False, reason
+        await asyncio.sleep(2)
+
+
+async def _start_verified_tunnel(tunnel, start_timeout=45, probe_timeout=30, attempts=3):
+    last_err = "unknown"
+    for attempt in range(1, attempts + 1):
+        try:
+            url = await asyncio.to_thread(tunnel.start, start_timeout)
+            ok, reason = await _wait_for_public_health(url, probe_timeout)
+            if ok:
+                return url
+            last_err = f"public health probe failed ({reason})"
+        except Exception as e:
+            last_err = str(e)[:200]
+        log(f"[tunnel] start attempt {attempt}/{attempts} failed: {last_err}")
+        try:
+            tunnel.stop()
+        except Exception:
+            pass
+        if attempt < attempts:
+            await asyncio.sleep(min(5 * attempt, 15))
+    raise RuntimeError(f"serveo tunnel port {tunnel.local_port} failed verification: {last_err}")
+
+
+async def supervise_tunnel(tunnel):
+    last_url = tunnel.url
+    probe_failures = 0
+    while True:
+        await asyncio.sleep(TUNNEL_PROBE_INTERVAL_SECONDS)
+        if tunnel.alive():
+            ok, reason = await asyncio.to_thread(probe_public_health, tunnel.url)
+            if ok:
+                probe_failures = 0
+                continue
+            probe_failures += 1
+            log(f"[tunnel] public health probe failed ({reason}) [{probe_failures}/{TUNNEL_PROBE_FAILURES}]")
+            if probe_failures < TUNNEL_PROBE_FAILURES:
+                continue
+            log("[tunnel] tunnel unresponsive; restarting")
+            probe_failures = 0
+            tunnel.stop()
+        else:
             log(f"[tunnel] port {tunnel.local_port} process exited; reconnecting")
-            for attempt in range(1, 4):
-                try:
-                    url = await asyncio.to_thread(tunnel.start, 45)
-                    log(f"[tunnel] port {tunnel.local_port} reconnected: {url}")
-                    if url != last_url:
-                        last_url = url
-                        log(f"VOICE_API_URL={url}")
-                    break
-                except Exception as e:
-                    log(f"[tunnel] reconnect attempt {attempt} failed: {str(e)[:200]}")
-                    await asyncio.sleep(min(5 * attempt, 15))
+        try:
+            url = await _start_verified_tunnel(tunnel)
+            log(f"[tunnel] port {tunnel.local_port} reconnected: {url}")
+            if url != last_url:
+                last_url = url
+                log(f"VOICE_API_URL={url}")
+        except Exception as e:
+            log(f"[tunnel] reconnect failed: {str(e)[:200]}")
 
 
 async def main():
@@ -718,7 +805,7 @@ async def main():
 
     log("[setup] starting serveo tunnel")
     tunnel = Tunnel(API_PORT)
-    url = await asyncio.to_thread(tunnel.start, 60)
+    url = await _start_verified_tunnel(tunnel, start_timeout=60, probe_timeout=45, attempts=3)
     log(f"VOICE_API_URL={url}")
     log(f"VOICE_API_TOKEN={TOKEN}")
     log(f"READY=1")

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 TMP = tempfile.mkdtemp(prefix="kernel-service-test-")
 os.environ["KAGGLE_VOICE_WORK"] = os.path.join(TMP, "working")
@@ -70,6 +71,53 @@ class KernelHelpersTest(unittest.TestCase):
         src = inspect.getsource(ks)
         self.assertNotIn("StrictHostKeyChecking=no", src)
         self.assertNotIn("UserKnownHostsFile=/dev/null", src)
+
+    def test_probe_public_health(self):
+        class FakeResp:
+            status = 200
+
+            def __init__(self, body):
+                self._body = body
+
+            def read(self, n=-1):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        orig = ks.urllib.request.urlopen
+        try:
+            ks.urllib.request.urlopen = lambda req, timeout=8: FakeResp(b'{"ok": true}')
+            ok, reason = ks.probe_public_health("https://example.test")
+            self.assertTrue(ok)
+            self.assertEqual(reason, "ok")
+
+            ks.urllib.request.urlopen = lambda req, timeout=8: FakeResp(b'{"ok": false}')
+            ok, reason = ks.probe_public_health("https://example.test")
+            self.assertFalse(ok)
+            self.assertIn("unexpected", reason)
+
+            def raise_http(req, timeout=8):
+                raise ks.urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, None)
+
+            ks.urllib.request.urlopen = raise_http
+            ok, reason = ks.probe_public_health("https://example.test")
+            self.assertFalse(ok)
+            self.assertEqual(reason, "HTTP 502")
+
+            ks.urllib.request.urlopen = lambda req, timeout=8: (_ for _ in ()).throw(TimeoutError())
+            ok, reason = ks.probe_public_health("https://example.test")
+            self.assertFalse(ok)
+            self.assertEqual(reason, "TimeoutError")
+
+            ok, reason = ks.probe_public_health("")
+            self.assertFalse(ok)
+            self.assertEqual(reason, "no url")
+        finally:
+            ks.urllib.request.urlopen = orig
 
     def test_constant_time_compare(self):
         self.assertTrue(ks.constant_time_compare("Bearer abc", "Bearer abc"))
@@ -182,6 +230,54 @@ class KernelHelpersTest(unittest.TestCase):
         finally:
             ks.find_input_file = orig_find
             ks.download_asset = orig_dl
+
+
+class TunnelSupervisionTest(unittest.IsolatedAsyncioTestCase):
+    class FakeTunnel:
+        def __init__(self):
+            self.local_port = 8000
+            self.url = None
+            self.start_calls = 0
+            self.stop_calls = 0
+            self.started_url = None
+
+        def start(self, timeout=45):
+            self.start_calls += 1
+            self.url = self.started_url or f"https://trial-{self.start_calls}.example.test"
+            return self.url
+
+        def stop(self):
+            self.stop_calls += 1
+            self.url = None
+
+    async def test_start_verified_tunnel_accepts_healthy_url(self):
+        tunnel = self.FakeTunnel()
+        tunnel.started_url = "https://ok.example.test"
+        with mock.patch.object(ks, "_wait_for_public_health", mock.AsyncMock(return_value=(True, "ok"))):
+            url = await ks._start_verified_tunnel(tunnel)
+        self.assertEqual(url, "https://ok.example.test")
+        self.assertEqual(tunnel.start_calls, 1)
+        self.assertEqual(tunnel.stop_calls, 0)
+
+    async def test_start_verified_tunnel_retries_unhealthy_url(self):
+        tunnel = self.FakeTunnel()
+        probes = [(False, "HTTP 502"), (True, "ok")]
+        with mock.patch.object(ks, "_wait_for_public_health", mock.AsyncMock(side_effect=probes)), \
+             mock.patch.object(ks.asyncio, "sleep", mock.AsyncMock()):
+            url = await ks._start_verified_tunnel(tunnel)
+        self.assertEqual(url, "https://trial-2.example.test")
+        self.assertEqual(tunnel.start_calls, 2)
+        self.assertEqual(tunnel.stop_calls, 1)
+
+    async def test_start_verified_tunnel_fails_after_exhausting_attempts(self):
+        tunnel = self.FakeTunnel()
+        with mock.patch.object(ks, "_wait_for_public_health", mock.AsyncMock(return_value=(False, "HTTP 502"))):
+            with self.assertRaises(RuntimeError) as ctx:
+                await ks._start_verified_tunnel(tunnel, attempts=1)
+        self.assertIn("failed verification", str(ctx.exception))
+        self.assertIn("HTTP 502", str(ctx.exception))
+        self.assertEqual(tunnel.start_calls, 1)
+        self.assertEqual(tunnel.stop_calls, 1)
 
 
 @unittest.skipUnless(HAVE_FASTAPI, "fastapi/httpx TestClient not installed")
