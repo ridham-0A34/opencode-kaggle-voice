@@ -1564,6 +1564,14 @@ function handleEventLine(run, line) {
     return;
   }
 
+  if (ev && ev.type === 'error' && ev.error) {
+    run.providerError = {
+      type: String(ev.error.type || ''),
+      message: String(ev.error.message || 'OpenCode model error'),
+    };
+    return;
+  }
+
   if (!ev || !ev.part) return;
 
   // Step boundaries delimit per-step text collection: reset on step_start,
@@ -1879,6 +1887,16 @@ async function runPrompt(chatId, text, opts = {}) {
         if (e && e.code === 429) queuePendingReply(key, finalText, run.placeholderId);
         else logErr('final reply delivery failed:', e.message);
       }
+      return;
+    }
+
+    if (run.providerError) {
+      const pe = run.providerError;
+      const freeLimit = /free[-.]?limit/i.test(pe.type) || /free usage limit/i.test(pe.message);
+      const hint = freeLimit
+        ? '\n\nFree-model limit reached for this session. Send /new to start a fresh session, or /model to switch models.'
+        : '';
+      await editStatus(key, run.placeholderId, `❌ OpenCode error: ${truncate(redact(pe.message), 1500)}${hint}`);
       return;
     }
 
