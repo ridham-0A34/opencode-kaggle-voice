@@ -1,18 +1,19 @@
 # opencode-telegram-voice
 
-CPU-only, keyless voice STT + TTS for the custom OpenCode Telegram bot, hosted on a private Kaggle kernel.
+Keyless voice STT + TTS for the custom OpenCode Telegram bot: warm public Hugging Face Spaces by default, with a private CPU Kaggle kernel as automatic fallback.
 
-- **STT:** faster-whisper `base` (int8, CPU) — ffmpeg decodes voice notes to raw PCM → numpy.
-- **TTS:** kokoro-onnx `kokoro-v1.0.onnx` (fp32, ~325 MB) + `voices-v1.0.bin`, fallback order fp32 → int8 → fp16 (default voice `af_heart`, `en-us`); `KAGGLE_VOICE_KOKORO_MODEL` pins a model, `KAGGLE_VOICE_TTS_THREADS`/`TTS_THREADS` overrides thread count (default 2) — WAV → OGG/Opus via ffmpeg.
-- **Transport:** private Kaggle kernel (FastAPI/uvicorn, `enableGpu=false`, `enableTpu=false`, internet on) exposed through a Serveo SSH tunnel. Because Serveo drops single HTTP responses over ~5 s, STT/TTS use an **async job pattern**: `POST /stt|/tts` returns `202 {job_id}` immediately; the host polls `GET /jobs/{id}` and fetches audio from `GET /jobs/{id}/audio`.
-- **No API keys required.** The Telegram bot auto-resolves to the Kaggle kernel when no provider keys are configured; OpenAI/Groq/ElevenLabs/Deepgram remain available when keyed, and an opt-in public Kokoro HF Space fallback exists (default off; see privacy note). `/health` also returns `voices` (array of 54 voice names), `voices_count`, `tts_threads`.
+- **STT (default):** public HF Space `https://openai-whisper.hf.space` (Whisper large-v3-turbo via Gradio API, answers in seconds; optional HF token from `~/.config/huggingface/token` adds ZeroGPU quota). Falls back automatically to the Kaggle kernel (`faster-whisper base`, int8, CPU) on any Space error/timeout.
+- **TTS (default):** public HF Space `https://pendrokar-kokoro-tts.hf.space` (Kokoro, keyless; WAV → vendored LAME MP3). Falls back automatically to the Kaggle kernel (`kokoro-onnx` fp32 → int8 → fp16, default `af_heart`/`en-us`, OGG/Opus) on any Space error.
+- **Optional API-key providers:** OpenAI / Groq / ElevenLabs / Deepgram are used first when configured (`STT_PROVIDER`/`TTS_PROVIDER` or config `voice.stt`/`voice.tts` + keys); with no keys, `auto` uses the HF Spaces above, then Kaggle as the last-resort fallback.
+- **Kaggle fallback transport:** private CPU kernel (FastAPI/uvicorn, `enableGpu=false`, `enableTpu=false`, internet on) exposed through a Serveo SSH tunnel; async job pattern because Serveo caps single responses at ~5 s (`POST /stt|/tts` → `202 {job_id}`, `GET /jobs/{id}`, `GET /jobs/{id}/audio`). Kernel TTS: `kokoro-onnx` `kokoro-v1.0.onnx` + `voices-v1.0.bin`, threads `KAGGLE_VOICE_TTS_THREADS`/`TTS_THREADS` (default 2).
+- **No API keys required.** `/health` also returns `voices` (array of 54 voice names), `voices_count`, `tts_threads`.
 - **Telegram rate-limit resilience:** a `429` from Telegram (`parameters.retry_after`, which can be hours after a flagged edit loop) is never slept on inside a request. The bot records the flood deadline, fails fast, stops non-essential edits (cold-start view/dashboard), and queues final replies in `state.json` (last up to 5 per chat, mode 600) for ordered delivery once the limit clears. Runs release immediately instead of holding the per-chat lock for hours. The live dashboard auto-refreshes only while a session in its own family is active, at most every 15 s and 10 min total, skips unchanged text, and pauses on any 429 (`OPENCODE_TELEGRAM_DASH_REFRESH_MS`, `OPENCODE_TELEGRAM_DASH_MAX_TICKS`).
 - **Cold-start live view:** when the idle-shut-down Kaggle kernel has to cold-start (or the voice tunnel is reconnecting), the bot keeps one Telegram message updated in place with a 5-step checklist (`Launch Kaggle kernel` → `Install packages` → `Load speech models` → `Open voice tunnel` → `Verify voice API`), percent, progress bar, and elapsed time. It finishes as `✅ Voice engine ready in m:ss` (auto-deleted after 10 s) or a failure message with the error; `/warm` and `/voice status` expose the same view/state. TTS replies, STT voice notes, and `/warm` all show it.
 - **Safe defaults:** Telegram `autoApprove` defaults to `false`; kernel slug is configurable (no hardcoded username); health failures retry without stopping a running kernel; Serveo SSH host key is pinned; kernel self-exits when idle. No telephony.
 
 ## What it does
 
-Incoming Telegram voice note → bot transcribes it (STT) → transcript runs through the same OpenCode session/queue as a text message → agent's answer is synthesized (TTS) and sent back as a voice note (`/voice on`, default on when TTS is configured). With `autoApprove` off, the bot first echoes `🎙 Heard: …` so you can see the transcription, and OpenCode runs without `--auto`. All provider API keys are optional; with none configured, STT and TTS both run on the private Kaggle CPU kernel. Text messages that explicitly request a spoken reply (e.g. “explain everything in voice”, “send me a voice note”, “reply with a voice message”) are also answered with a synthesized voice note; plain status/fix messages that merely mention “voice” stay text replies.
+Incoming Telegram voice note → bot transcribes it (STT: HF Whisper Space, Kaggle fallback) → transcript runs through the same OpenCode session/queue as a text message → agent's answer is synthesized (TTS: HF Kokoro Space, Kaggle fallback; long replies chunked in order up to `maxVoiceChars`) and sent back as voice notes (`/voice on`, default on when TTS is configured). With `autoApprove` off, the bot first echoes `🎙 Heard: …` so you can see the transcription, and OpenCode runs without `--auto`. All provider API keys are optional; with none configured, STT and TTS use the HF Spaces and fall back to the private Kaggle CPU kernel only if a Space fails. Text messages that explicitly request a spoken reply (e.g. “explain everything in voice”, “send me a voice note”, “reply with a voice message”) are also answered with a synthesized voice note; plain status/fix messages that merely mention “voice” stay text replies.
 
 ## Architecture
 
@@ -23,9 +24,11 @@ Telegram user (voice note)
 opencode-telegram-bot.mjs                 (host, Node built-ins only)
   /voice on|off|status, /model validation
   autoApprove: explicit `true` only -> passes --auto to `opencode run`
-  provider resolution: openai→groq→elevenlabs→deepgram→kaggle; optional opt-in Kokoro fallback
-        │  kaggle = default when no keys (keyless)
-        ▼
+  STT provider auto: openai→groq→elevenlabs→deepgram (keyed, optional) → hf whisper space → kaggle fallback
+  TTS provider auto: openai→elevenlabs→deepgram (keyed, optional) → kokoro HF space → kaggle fallback
+        │  no keys = keyless HF Spaces primary, Kaggle automatic fallback
+        ├──▶ HF Spaces: openai-whisper.hf.space (STT) · pendrokar-kokoro-tts.hf.space (TTS)
+        ▼ (fallback only)
 kaggle-voice.mjs                          (host helper, Node built-ins only)
   slug: --slug → env → bot config → saved session → Kaggle username/opencode-voice
   ensureVoiceSession → health retries → resync log markers → relaunch only if Kaggle says kernel is dead
@@ -112,7 +115,8 @@ Copy `config/telegram-bot.example.json` (installer copies it only if missing) an
 
 - `autoApprove` is `false` by default; the bot passes `--auto` to `opencode run` only when it is explicitly `true`.
 - `voice.kaggle.slug` / `dataset` are optional (`""` means auto-resolve).
-- `voice.tts.kokoroFallback` defaults to `false`. When explicitly `true` (or `KOKORO_TTS_FALLBACK=1`), a failed Kaggle TTS call sends the speakable reply text to the public Kokoro HF Space (`pendrokar-kokoro-tts.hf.space`) and returns its MP3 — only enable if you accept sending reply text to that third party.
+- With no API keys, `"auto"` uses the public HF Spaces first: STT audio goes to `https://openai-whisper.hf.space` and TTS reply text goes to `https://pendrokar-kokoro-tts.hf.space` (third-party processing; no other chat data is sent). If either Space fails, that request automatically falls back to the Kaggle kernel (which shows the cold-start view).
+- `voice.tts.kokoroFallback` defaults to `false`; it only enables the reverse fallback when the explicit `provider: "kaggle"` path fails (sends reply text to the Kokoro HF Space). Not needed with `"auto"`, which already prefers Kokoro.
 - `voice.kaggle.idleTimeoutSeconds` sets the kernel idle timeout in seconds (default `1800`; the kernel keeps 1800 s when unset). Host precedence: `--idle-timeout` flag > env `OPENCODE_KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS` (alias `KAGGLE_VOICE_IDLE_TIMEOUT_SECONDS`) > this config value. The kernel exits after that many seconds without voice API activity (`/health` does not count; active jobs delay exit); the next voice request cold-starts it. In the kernel env, `<= 0` disables idle shutdown.
 - **New Kaggle account with no kernels:** username auto-detection reads the cached `username` in `~/.kaggle/remote.json` (populated by `kaggle-remote auth`) or the owner of an existing kernel from Kaggle `ListKernels`. If neither exists (brand-new account, zero kernels, no cached username), the helper cannot guess the username and exits with instructions: set `voice.kaggle.slug` once (e.g. `"yourname/opencode-voice"`), or pass `--slug owner/slug` / set `OPENCODE_KAGGLE_VOICE_SLUG`.
 

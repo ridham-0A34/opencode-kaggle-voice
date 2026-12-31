@@ -70,7 +70,7 @@ API key precedence: config `apiKey` if non-empty, else env `STT_API_KEY`/`TTS_AP
 
 ## Providers
 
-STT (`voice.stt.provider` / auto order `[openai, groq, elevenlabs, deepgram, kaggle]`):
+STT (`voice.stt.provider` / auto order `[openai, groq, elevenlabs, deepgram, hf, kaggle]`):
 
 | Provider | Endpoint | Auth | Default model | Response |
 |---|---|---|---|---|
@@ -78,9 +78,10 @@ STT (`voice.stt.provider` / auto order `[openai, groq, elevenlabs, deepgram, kag
 | groq | `${apiUrl\|https://api.groq.com/openai/v1}/audio/transcriptions` | Bearer | `whisper-large-v3-turbo` | `{text}` multipart |
 | elevenlabs | `https://api.elevenlabs.io/v1/speech-to-text` | `xi-api-key` | `scribe_v2` | `{text}` multipart |
 | deepgram | `https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true` | `Authorization: Token` | nova-3 | `results.channels[0].alternatives[0].transcript`, raw body |
+| hf | `https://openai-whisper.hf.space` (public Gradio Space: `/gradio_api/upload` → `/gradio_api/call/predict` → SSE) | none; optional HF token from `~/.config/huggingface/token` adds ZeroGPU quota | whisper large-v3-turbo | transcript string; failures auto-fall back to `kaggle` |
 | kaggle | Kaggle CPU kernel via `~/.local/bin/kaggle-voice` (Serveo tunnel) | Bearer (local token) | `faster-whisper-base` | `{text}` multipart, OGG/Opus via ffmpeg |
 
-TTS (`voice.tts.provider` / auto: keyed providers `[openai, elevenlabs, deepgram]`, else `kaggle`):
+TTS (`voice.tts.provider` / auto: keyed providers `[openai, elevenlabs, deepgram]`, else `kokoro` with automatic `kaggle` fallback):
 
 | Provider | Endpoint | Auth | Default model/voice | Output |
 |---|---|---|---|---|
@@ -90,17 +91,17 @@ TTS (`voice.tts.provider` / auto: keyed providers `[openai, elevenlabs, deepgram
 | kaggle | Kaggle CPU kernel via `~/.local/bin/kaggle-voice` (Serveo tunnel) | Bearer (local token) | `kokoro-v1.0.int8.onnx`, `af_heart` | OGG/Opus directly (`reply.ogg`, `audio/ogg`) |
 | kokoro | `https://pendrokar-kokoro-tts.hf.space` (Gradio `/generate_first`) | none (keyless) | `af_heart`, `en-us`, speed 1 | WAV 24kHz mono → MP3 |
 
-Provider selection: explicit name, or `"auto"`/omitted → keyed providers `[openai, elevenlabs, deepgram]` are tried in order; if none have a key, `kaggle` is used (keyless, runs on a private Kaggle CPU kernel, cold-started lazily). Explicit `kokoro` works even when other keys are set. Kokoro is no longer an automatic fallback when Kaggle TTS fails; set `voice.tts.kokoroFallback: true` (or `KOKORO_TTS_FALLBACK=1`) to enable that opt-in fallback.
+Provider selection: explicit name, or `"auto"`/omitted → for STT, keyed providers `[openai, groq, elevenlabs, deepgram]` are tried first, then the keyless public HF Whisper Space (`hf`), then `kaggle` as automatic fallback; for TTS, keyed providers `[openai, elevenlabs, deepgram]` first, then the public Kokoro HF Space (`kokoro`), then `kaggle` as automatic fallback. HF Space calls answer in seconds (no Kaggle cold start); Kaggle is only cold-started if the Space fails. Explicit `kokoro`/`kaggle` work even when other keys are set. `voice.tts.kokoroFallback: true` (`KOKORO_TTS_FALLBACK=1`) still enables the reverse opt-in fallback when the explicit `kaggle` provider fails.
 
-## Kaggle TTS (keyless, Kaggle CPU kernel)
+## Kaggle TTS (keyless fallback, Kaggle CPU kernel)
 
-With no TTS keys configured, `"auto"` resolves to `kaggle` by default. TTS is synthesized on a private Kaggle CPU kernel via kokoro-onnx (ONNX int8 model) and returned as OGG/Opus (`reply.ogg`, `audio/ogg`) — sent directly via `sendVoice` with no MP3 transcoding needed. The kernel slug resolves from `voice.kaggle.slug`/env/helper default; an optional dataset (`voice.kaggle.dataset`) can provide cached models instead of downloading them. The kernel is cold-started on first use (takes a few minutes; a `⏳ Cold-starting…` notice is sent once) and models live at `/kaggle/working/voice_models` while it stays alive (idle self-shutdown after 30 min by default). Health failures retry without stopping a running kernel. See the `kaggle-voice` skill for full details, CLI, and limits.
+With no TTS keys configured, `"auto"` resolves to `kokoro` (public HF Space) and falls back to `kaggle` on failure. TTS on the Kaggle path is synthesized on a private Kaggle CPU kernel via kokoro-onnx (ONNX int8 model) and returned as OGG/Opus (`reply.ogg`, `audio/ogg`) — sent directly via `sendVoice` with no MP3 transcoding needed. The kernel slug resolves from `voice.kaggle.slug`/env/helper default; an optional dataset (`voice.kaggle.dataset`) can provide cached models instead of downloading them. The kernel is cold-started on first use (takes a few minutes; a `⏳ Cold-starting…` notice is sent once) and models live at `/kaggle/working/voice_models` while it stays alive (idle self-shutdown after 30 min by default). Health failures retry without stopping a running kernel. See the `kaggle-voice` skill for full details, CLI, and limits.
 
-## Kokoro TTS (keyless, explicit or opt-in fallback)
+## Kokoro TTS (keyless, default public HF Space)
 
 Kokoro returns RIFF/WAVE audio (24 kHz mono, 16-bit PCM), which Telegram's `sendVoice` does not accept, so it is transcoded to MP3 with a vendored pure-JS LAME encoder (`@breezystack/lamejs` v1.2.7, vendored at `~/.config/opencode/skills/telegram-voice/scripts/lamejs.js`, imported at runtime via `pathToFileURL` — **no npm runtime dependency**). MP3 is encoded at ~64 kbps mono at the input sample rate (24 kHz is natively supported). The Kokoro 5000-char call limit is guarded (the bot caps speakable input at `maxVoiceChars`, default 1200).
 
-Use Kokoro explicitly (`"provider": "kokoro"`) or opt into fallback with `"kokoroFallback": true` / `KOKORO_TTS_FALLBACK=1`; the fallback only runs when Kaggle TTS fails. **Privacy:** fallback/ explicit Kokoro sends the speakable reply text to the public HF Space `https://pendrokar-kokoro-tts.hf.space` (third party), which is why it is off by default.
+`"auto"` now resolves to Kokoro (public HF Space) when no TTS API keys are configured; if the Space errors, the bot automatically falls back to the Kaggle kernel. **Privacy:** the Kokoro path sends the speakable reply text to the public HF Space `https://pendrokar-kokoro-tts.hf.space` (third party) and the `hf` STT path sends the voice audio to the public Space `https://openai-whisper.hf.space`; no credentials or other chat data are sent (an optional HF token from `~/.config/huggingface/token` is sent as a Bearer header for ZeroGPU quota).
 
 ## Commands
 

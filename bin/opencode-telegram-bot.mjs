@@ -73,8 +73,11 @@ Commands:
 /stop — interrupt the running request (cancels queued messages too)
 /model [provider/model | reset] — show or set the model
 /cd [path] — show or change the working directory (starts a new session)
+/dashboard — live agents, models, speed and context usage
 /voice [on|off|status|name <voice>|speed <value>] — voice replies settings
 /warm — warm up the Kaggle voice kernel (live cold-start progress view)
+
+While a task is running, any new text message is steered into the same session immediately (OpenCode steer delivery).
 
 Everything runs on this device through OpenCode.`;
 
@@ -692,10 +695,15 @@ async function finishColdStartView(chatId, ok, detailOrOpts) {
 // Voice notes / STT + TTS (option C, no telephony)
 // ---------------------------------------------------------------------------
 
-const STT_ORDER = ['openai', 'groq', 'elevenlabs', 'deepgram', 'kaggle'];
+const STT_ORDER = ['openai', 'groq', 'elevenlabs', 'deepgram', 'hf', 'kaggle'];
 const TTS_KEYED_ORDER = ['openai', 'elevenlabs', 'deepgram'];
-const TTS_ORDER = ['openai', 'elevenlabs', 'deepgram', 'kaggle', 'kokoro'];
+const TTS_ORDER = ['openai', 'elevenlabs', 'deepgram', 'kokoro', 'kaggle'];
 const KAGGLE_COLD_START_MSG = '⏳ Cold-starting the Kaggle voice engine (first voice request, may take a few minutes)…';
+// Public HF Spaces (keyless Gradio APIs). Preferred over the Kaggle cold start:
+// they run on warm GPU/CPU hardware and answer in seconds. Kaggle stays as
+// the automatic fallback when a Space is asleep, rate-limited or errors.
+const DEFAULT_HF_WHISPER_API_URL = 'https://openai-whisper.hf.space';
+const HF_TOKEN_PATH = path.join(HOME, '.config/huggingface/token');
 const PROVIDER_KEY_ENV = {
   openai: 'OPENAI_API_KEY',
   groq: 'GROQ_API_KEY',
@@ -799,6 +807,9 @@ function resolveStt(sec) {
   const model = envStr('STT_MODEL') || String(sec.model || '').trim();
   const language = envStr('STT_LANGUAGE') || String(sec.language || '').trim();
   for (const p of order) {
+    if (p === 'hf') {
+      return { provider: 'hf', apiKey: '', apiUrl: apiUrl || DEFAULT_HF_WHISPER_API_URL, model, language };
+    }
     if (p === 'kaggle') {
       return { provider: 'kaggle', apiKey: '', apiUrl, model, language };
     }
@@ -867,14 +878,14 @@ function resolveTts(sec) {
     return null; // unknown provider
   }
 
-  // Auto: iterate keyed providers by resolved key, fall back to keyless kaggle
-  // (and then kokoro as an explicit choice). No keys here -> auto resolves to kaggle.
+  // Auto: iterate keyed providers by resolved key, then prefer the warm public
+  // Kokoro HF Space; Kaggle remains the automatic fallback at reply time.
   const baseKey = sectionApiKey(sec, 'tts');
   for (const p of TTS_KEYED_ORDER) {
     const key = baseKey || providerKey(p, '');
     if (key) return { provider: p, apiKey: key, apiUrl, model, voice: voice || defaultTtsVoice(p) };
   }
-  return kaggleTtsResult();
+  return kokoroResult();
 }
 
 function resolveVoiceConfig() {
@@ -958,21 +969,119 @@ async function sttDeepgram(buffer, mimeType, stt) {
   return String(alt.transcript || '').trim();
 }
 
+let hfTokenCache;
+function hfSpaceAuthHeaders() {
+  if (hfTokenCache === undefined) {
+    try {
+      const t = fs.readFileSync(HF_TOKEN_PATH, 'utf8').trim();
+      hfTokenCache = t || '';
+    } catch { hfTokenCache = ''; }
+  }
+  return hfTokenCache ? { Authorization: `Bearer ${hfTokenCache}` } : {};
+}
+
+// Read an HF Gradio SSE stream until the "complete" event; returns the parsed
+// JSON payload from its data: line.
+async function readGradioSseComplete(url, timeoutMs, label) {
+  const headers = hfSpaceAuthHeaders();
+  const res = await fetchWithTimeout(url, { method: 'GET', headers }, timeoutMs);
+  if (!res.ok) throw new Error(`${label} SSE failed: HTTP ${res.status}`);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let curEvent = '';
+  let curData = '';
+  const release = () => { try { reader.releaseLock(); } catch {} };
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).replace(/\r$/, '');
+        buf = buf.slice(nl + 1);
+        if (line.startsWith('event:')) curEvent = line.slice(6).trim();
+        else if (line.startsWith('data:')) curData += (curData ? '\n' : '') + line.slice(5).trim();
+        else if (line === '') {
+          if (curEvent === 'complete') {
+            try { return JSON.parse(curData); } catch { return curData; }
+          }
+          if (curEvent === 'error') throw new Error(`${label} error: ${curData}`);
+          curEvent = ''; curData = '';
+        }
+      }
+    }
+  } finally {
+    release();
+  }
+  throw new Error(`${label} SSE ended without complete event`);
+}
+
+// HF Space STT (public openai/whisper Gradio Space): upload audio -> /predict
+// -> SSE -> transcript string. Keyless; optional HF token adds ZeroGPU quota.
+async function sttHfSpace(buffer, mimeType, stt) {
+  const base = String((stt && stt.apiUrl) || DEFAULT_HF_WHISPER_API_URL).replace(/\/$/, '');
+  const auth = hfSpaceAuthHeaders();
+  const mime = mimeType || 'audio/ogg';
+  const form = new FormData();
+  form.append('files', new Blob([buffer], { type: mime }), 'voice.ogg');
+  const upRes = await fetchWithTimeout(`${base}/gradio_api/upload`, { method: 'POST', headers: auth, body: form }, 45000);
+  if (!upRes.ok) throw new Error(`HF STT upload failed: HTTP ${upRes.status}`);
+  const upData = await upRes.json().catch(() => null);
+  const uploaded = Array.isArray(upData) ? upData[0] : (upData && upData.path) || '';
+  if (!uploaded) throw new Error('HF STT upload: no file path returned');
+  const fileObj = { path: uploaded, meta: { _type: 'gradio.FileData' }, orig_name: 'voice.ogg', mime_type: mime };
+  const callRes = await fetchWithTimeout(`${base}/gradio_api/call/predict`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...auth },
+    body: JSON.stringify({ data: [fileObj, 'transcribe'] }),
+  }, 30000);
+  if (!callRes.ok) throw new Error(`HF STT submit failed: HTTP ${callRes.status}`);
+  const callData = await callRes.json().catch(() => ({}));
+  const eventId = callData && callData.event_id;
+  if (!eventId) throw new Error('HF STT: no event_id returned');
+  const data = await readGradioSseComplete(`${base}/gradio_api/call/predict/${eventId}`, 90000, 'HF STT');
+  const text = Array.isArray(data) ? data[0] : (typeof data === 'string' ? data : '');
+  if (typeof text !== 'string') throw new Error('HF STT: unexpected result');
+  return text.trim();
+}
+
 async function transcribeVoiceBuffer(buffer, mimeType, vcfg, onColdStart, onProgress) {
   const stt = (vcfg && vcfg.stt) ? vcfg.stt : resolveVoiceConfig().stt;
   if (!stt) throw new Error('STT provider not configured');
+  const kaggleStt = async () => {
+    const slug = (vcfg && vcfg.kaggleSlug) || kaggleSlugSetting();
+    const dataset = (vcfg && vcfg.kaggleDataset) || kaggleDatasetSetting();
+    const opts = { mime: mimeType, language: stt.language, onColdStart, onProgress };
+    if (slug) opts.slug = slug;
+    if (dataset) opts.dataset = dataset;
+    return (await voiceStt(buffer, 'voice.ogg', opts)).text;
+  };
   switch (stt.provider) {
     case 'openai': return sttOpenai(buffer, mimeType, stt);
     case 'groq': return sttGroq(buffer, mimeType, stt);
     case 'elevenlabs': return sttElevenlabs(buffer, mimeType, stt);
     case 'deepgram': return sttDeepgram(buffer, mimeType, stt);
+    case 'hf': {
+      const t0 = Date.now();
+      try {
+        const text = await sttHfSpace(buffer, mimeType, stt);
+        log(`voice STT: hf whisper space ok (${Date.now() - t0}ms, ${text.length} chars)`);
+        return text;
+      } catch (e) {
+        logErr(`HF Space STT failed after ${Date.now() - t0}ms; falling back to Kaggle:`, e.message);
+        const t1 = Date.now();
+        const text = await kaggleStt();
+        log(`voice STT: kaggle fallback ok (${Date.now() - t1}ms, ${text.length} chars)`);
+        return text;
+      }
+    }
     case 'kaggle': {
-      const slug = (vcfg && vcfg.kaggleSlug) || kaggleSlugSetting();
-      const dataset = (vcfg && vcfg.kaggleDataset) || kaggleDatasetSetting();
-      const opts = { mime: mimeType, language: stt.language, onColdStart, onProgress };
-      if (slug) opts.slug = slug;
-      if (dataset) opts.dataset = dataset;
-      return (await voiceStt(buffer, 'voice.ogg', opts)).text;
+      const t0 = Date.now();
+      const text = await kaggleStt();
+      log(`voice STT: kaggle ok (${Date.now() - t0}ms, ${text.length} chars)`);
+      return text;
     }
     default: throw new Error(`Unknown STT provider: ${stt.provider}`);
   }
@@ -1394,9 +1503,12 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
       if (abortSignal && abortSignal.aborted) break;
       let audio = null;
       let viaKokoroFallback = false;
+      let viaKaggleFallback = false;
       let chunkErr = null;
+      const ttsT0 = Date.now();
       try {
         audio = await synthesizeSpeech(chunks[i], tts, { slug: vcfg.kaggleSlug, dataset: vcfg.kaggleDataset, onColdStart, onProgress });
+        log(`voice TTS chunk ${i + 1}/${chunks.length}: ${tts.provider} ok (${Date.now() - ttsT0}ms, ${audio.length} bytes)`);
       } catch (e) {
         chunkErr = e;
         logErr(`voice chunk ${i + 1} failed:`, e.message);
@@ -1412,9 +1524,20 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
             };
             audio = await ttsKokoro(chunks[i], kokoroCfg);
             viaKokoroFallback = true;
-            log('voice chunk: Kaggle TTS failed; used opt-in Kokoro HF Space fallback (text sent to public Space)');
+            log(`voice TTS chunk ${i + 1}/${chunks.length}: kokoro fallback ok (${Date.now() - ttsT0}ms, ${audio.length} bytes; Kaggle TTS failed, text sent to public Space)`);
           } catch (e2) {
             logErr(`voice chunk ${i + 1} Kokoro fallback failed:`, e2.message);
+          }
+        }
+        if (!audio && vcfg.tts.provider === 'kokoro' && !(abortSignal && abortSignal.aborted)) {
+          try {
+            const kaggleCfg = { ...tts, provider: 'kaggle' };
+            const res = await ttsKaggle(chunks[i], kaggleCfg, onColdStart, vcfg.kaggleSlug, vcfg.kaggleDataset);
+            audio = res.buffer;
+            viaKaggleFallback = true;
+            log(`voice TTS chunk ${i + 1}/${chunks.length}: kaggle fallback ok (${Date.now() - ttsT0}ms, ${audio.length} bytes; Kokoro HF Space failed)`);
+          } catch (e2) {
+            logErr(`voice chunk ${i + 1} Kaggle fallback failed:`, e2.message);
           }
         }
         if (!audio) {
@@ -1424,7 +1547,7 @@ async function handleVoiceReply(chatId, placeholderId, finalText) {
       if (abortSignal && abortSignal.aborted) break;
       if (audio) {
         try {
-          const isKaggle = vcfg.tts.provider === 'kaggle' && !viaKokoroFallback;
+          const isKaggle = (vcfg.tts.provider === 'kaggle' && !viaKokoroFallback) || viaKaggleFallback;
           await sendVoiceNote(chatId, audio, isKaggle ? { filename: 'reply.ogg', mime: 'audio/ogg' } : undefined);
           voiceSent = true;
           await finishColdStartView(chatId, true);
@@ -1924,6 +2047,498 @@ async function runPrompt(chatId, text, opts = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// OpenCode local service API (dashboard metrics + live steering)
+// ---------------------------------------------------------------------------
+
+const SERVICE_STATE_PATH = path.join(HOME, '.local/state/opencode/service.json');
+
+function readServiceInfo() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SERVICE_STATE_PATH, 'utf8'));
+    if (!raw || !raw.url || !raw.password) return null;
+    return { url: String(raw.url).replace(/\/$/, ''), password: raw.password };
+  } catch {
+    return null;
+  }
+}
+
+async function ocApi(method, apiPath, body, timeoutMs = 15000) {
+  const svc = readServiceInfo();
+  if (!svc) return { ok: false, status: 0, error: 'OpenCode service endpoint not found (~/.local/state/opencode/service.json)' };
+  const headers = {
+    Authorization: 'Basic ' + Buffer.from(`opencode:${svc.password}`).toString('base64'),
+    Accept: 'application/json',
+  };
+  const opts = { method, headers, signal: AbortSignal.timeout(timeoutMs) };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  try {
+    const res = await fetch(svc.url + apiPath, opts);
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) {
+      const msg = (data && (data.message || data.error || data._tag)) || (typeof data === 'string' ? data.slice(0, 200) : '') || `HTTP ${res.status}`;
+      return { ok: false, status: res.status, error: String(msg), data };
+    }
+    return { ok: true, status: res.status, data };
+  } catch (e) {
+    return { ok: false, status: 0, error: e.message || String(e), data: null };
+  }
+}
+
+// Live per-session state built from OpenCode's SSE event stream.
+const liveMetrics = new Map(); // sessionID -> metric object
+
+function liveMetric(sessionID) {
+  let m = liveMetrics.get(sessionID);
+  if (!m) {
+    m = {
+      id: sessionID,
+      status: 'idle',
+      waiting: null,
+      agent: null,
+      model: null,
+      stepStartedAt: null,
+      firstTokenAt: null,
+      streamedAt: null,
+      tokens: null,
+      finish: null,
+      error: null,
+      outcome: null,
+      speedTps: null,
+      speedAt: null,
+      streamChars: 0,
+      lastDeltaAt: null,
+      currentTool: null,
+      steerPending: 0,
+      updatedAt: 0,
+    };
+    liveMetrics.set(sessionID, m);
+  }
+  return m;
+}
+
+function handleOcEvent(ev) {
+  const type = ev && ev.type;
+  const d = ev && ev.data;
+  if (!type || !d || typeof d.sessionID !== 'string') return;
+  const m = liveMetric(d.sessionID);
+  const now = Date.now();
+
+  if (type === 'session.execution.started') {
+    m.status = 'running';
+    m.waiting = null;
+    m.outcome = null;
+    m.error = null;
+    m.stepStartedAt = null;
+    m.firstTokenAt = null;
+    m.streamedAt = null;
+    m.streamChars = 0;
+    m.currentTool = null;
+  } else if (type === 'session.step.started') {
+    m.status = 'running';
+    m.waiting = 'model';
+    m.stepStartedAt = typeof d.started === 'number' ? d.started : now;
+    m.firstTokenAt = null;
+    m.streamedAt = null;
+    m.tokens = null;
+    m.finish = null;
+    m.streamChars = 0;
+    m.lastDeltaAt = null;
+    m.currentTool = null;
+    if (d.agent) m.agent = d.agent;
+    if (d.model) m.model = d.model;
+  } else if (type === 'session.step.first-token') {
+    m.firstTokenAt = now;
+    if (m.waiting === 'model') m.waiting = null;
+  } else if (type === 'session.step.streamed') {
+    m.streamedAt = now;
+  } else if (type === 'session.step.ended' || type === 'session.step.failed') {
+    if (d.tokens) m.tokens = d.tokens;
+    if (d.finish) m.finish = d.finish;
+    if (d.error) m.error = d.error;
+    const t = m.tokens || {};
+    const gen = (Number(t.output) || 0) + (Number(t.reasoning) || 0);
+    if (m.firstTokenAt && m.streamedAt && m.streamedAt > m.firstTokenAt && gen > 0) {
+      m.speedTps = gen / ((m.streamedAt - m.firstTokenAt) / 1000);
+      m.speedAt = now;
+    }
+    if (m.waiting === 'model') m.waiting = null;
+  } else if (type === 'session.text.delta' || type === 'session.reasoning.delta') {
+    m.waiting = null;
+    m.streamChars += String(d.delta || '').length;
+    m.lastDeltaAt = now;
+    if (m.status !== 'running') m.status = 'running';
+  } else if (type === 'session.tool.called') {
+    m.waiting = 'tool';
+    if (d.name) m.currentTool = d.name;
+  } else if (type === 'session.tool.progress') {
+    m.waiting = 'tool';
+  } else if (type === 'session.tool.success' || type === 'session.tool.failed') {
+    if (m.waiting === 'tool') m.waiting = 'model';
+  } else if (type === 'session.permission.create') {
+    m.waiting = 'permission';
+  } else if (type === 'session.permission.reply') {
+    if (m.waiting === 'permission') m.waiting = null;
+  } else if (type === 'session.execution.succeeded' || type === 'session.execution.failed' || type === 'session.execution.interrupted') {
+    m.status = 'completed';
+    m.outcome = type.slice('session.execution.'.length);
+    m.waiting = null;
+    // Preserve speed/context/tokens: only status changes.
+  } else if (type === 'session.inbox.enqueued') {
+    if (d.item && d.item.delivery === 'steer') m.steerPending += 1;
+  } else if (type === 'session.inbox.delivered' || type === 'session.inbox.cancelled') {
+    if (m.steerPending > 0) m.steerPending -= 1;
+  } else if (type === 'session.deleted') {
+    liveMetrics.delete(d.sessionID);
+    return;
+  } else {
+    return;
+  }
+  m.updatedAt = now;
+}
+
+async function eventStreamLoop() {
+  let backoff = 1000;
+  while (!shuttingDown) {
+    const svc = readServiceInfo();
+    if (!svc) {
+      await sleep(5000);
+      continue;
+    }
+    try {
+      const res = await fetch(svc.url + '/api/event', {
+        headers: {
+          Authorization: 'Basic ' + Buffer.from(`opencode:${svc.password}`).toString('base64'),
+          Accept: 'text/event-stream',
+        },
+      });
+      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
+      backoff = 1000;
+      log('opencode event stream connected');
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line.startsWith('data:')) {
+            const payload = line.slice(5).trim();
+            if (payload) {
+              try { handleOcEvent(JSON.parse(payload)); } catch {}
+            }
+          }
+        }
+      }
+    } catch (e) {
+      if (!shuttingDown) log('event stream error:', e.message);
+    }
+    await sleep(backoff);
+    backoff = Math.min(backoff * 2, 15000);
+  }
+}
+
+let modelCatalogCache = null; // { at, limits: Map(providerID/id -> context) }
+
+async function getModelLimits() {
+  if (modelCatalogCache && Date.now() - modelCatalogCache.at < 300000) return modelCatalogCache.limits;
+  const res = await ocApi('GET', '/api/model', undefined, 20000);
+  const limits = new Map();
+  const rows = res.ok && res.data && Array.isArray(res.data.data) ? res.data.data : [];
+  for (const m of rows) {
+    const ctx = m && m.limit && Number(m.limit.context);
+    if (m && ctx > 0) limits.set(`${m.providerID}/${m.id}`, ctx);
+  }
+  if (limits.size) modelCatalogCache = { at: Date.now(), limits };
+  return limits;
+}
+
+function modelLabel(model) {
+  if (!model || !model.id) return 'N/A';
+  return model.providerID ? `${model.providerID}/${model.id}` : String(model.id);
+}
+
+function fmtTokens(n) {
+  if (!Number.isFinite(n)) return 'N/A';
+  if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+function fmtDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return 'N/A';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return `${m}m ${r}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+// Fetch session messages (newest first) and derive metrics from the latest
+// assistant message that carries token usage.
+async function metricsFromApi(session) {
+  const res = await ocApi('GET', `/api/session/${encodeURIComponent(session.id)}/message?limit=8`);
+  const msgs = res.ok && res.data && Array.isArray(res.data.data) ? res.data.data : [];
+  let last = null;
+  for (const m of msgs) {
+    if (m && m.type === 'assistant' && m.tokens) {
+      last = m;
+      break;
+    }
+  }
+  const out = {
+    model: (session && session.model) || (last && last.model) || null,
+    agent: (session && session.agent) || (last && last.agent) || null,
+    tokens: last ? last.tokens : null,
+    speedTps: null,
+    contextUsed: null,
+    contextLimit: null,
+    lastActivityAt: (session && session.time && (session.time.updated || session.time.idle)) || null,
+    outcome: (session && session.outcome) || null,
+    lastFinish: last ? last.finish : null,
+  };
+  if (last) {
+    const t = last.tokens || {};
+    const cache = t.cache || {};
+    const gen = (Number(t.output) || 0) + (Number(t.reasoning) || 0);
+    const tm = last.time || {};
+    if (Number.isFinite(tm.firstToken) && Number.isFinite(tm.streamed) && tm.streamed > tm.firstToken && gen > 0) {
+      out.speedTps = gen / ((tm.streamed - tm.firstToken) / 1000);
+    }
+    const used = (Number(t.input) || 0) + (Number(cache.read) || 0) + (Number(t.output) || 0) + (Number(t.reasoning) || 0);
+    if (used > 0) out.contextUsed = used;
+    if (tm.completed) out.lastActivityAt = Math.max(out.lastActivityAt || 0, tm.completed);
+  }
+  if (out.model) {
+    const limits = await getModelLimits();
+    const key = `${out.model.providerID}/${out.model.id}`;
+    out.contextLimit = limits.get(key) || null;
+  }
+  return out;
+}
+
+async function collectFamily(mainId) {
+  const family = [];
+  if (!mainId) return family;
+  const mainRes = await ocApi('GET', `/api/session/${encodeURIComponent(mainId)}`);
+  if (mainRes.ok && mainRes.data && mainRes.data.data) family.push(mainRes.data.data);
+  let frontier = [mainId];
+  for (let depth = 0; depth < 2; depth++) {
+    const next = [];
+    for (const pid of frontier) {
+      const ch = await ocApi('GET', `/api/session?parentID=${encodeURIComponent(pid)}&limit=50&order=desc`);
+      const items = ch.ok && ch.data && Array.isArray(ch.data.data) ? ch.data.data : [];
+      for (const s of items) {
+        if (!family.some((x) => x.id === s.id)) family.push(s);
+        next.push(s.id);
+      }
+    }
+    if (!next.length) break;
+    frontier = next;
+  }
+  return family;
+}
+
+function statusOf(session, live, activeMap, recentWindowMs = 15 * 60 * 1000) {
+  const now = Date.now();
+  const active = activeMap[session.id];
+  const isLive = live && live.status === 'running' && (now - (live.updatedAt || 0)) < 10000;
+  if (active || isLive) {
+    if (live && (live.waiting === 'tool' || live.waiting === 'permission')) {
+      return { key: 'waiting', icon: '🟡', label: live.waiting === 'tool' ? `waiting (tool${live.currentTool ? `: ${live.currentTool}` : ''})` : 'waiting (permission)' };
+    }
+    let extra = '';
+    if (live && live.firstTokenAt && !live.streamedAt) extra = ' · streaming';
+    else if (live && live.streamChars > 0 && !live.streamedAt) extra = ' · streaming';
+    else if (live && live.waiting === 'model') extra = ' · waiting for model';
+    return { key: 'running', icon: '🟢', label: `running${extra}` };
+  }
+  const updated = (session.time && (session.time.updated || session.time.idle)) || 0;
+  if (updated && now - updated <= recentWindowMs) {
+    const oc = session.outcome || 'succeeded';
+    const icon = oc === 'failed' ? '❌' : oc === 'interrupted' ? '⏹' : '✅';
+    return { key: 'completed', icon, label: `completed (${oc})` };
+  }
+  return { key: 'idle', icon: '⚪', label: 'idle' };
+}
+
+async function buildDashboard(chatId) {
+  const key = String(chatId);
+  const cs = chatState(key);
+  const run = runs.get(key);
+  const mainId = cs.sessionId || (run && run.sessionId) || null;
+  const activeRes = await ocApi('GET', '/api/session/active');
+  const activeMap = activeRes.ok && activeRes.data && activeRes.data.data && typeof activeRes.data.data === 'object' ? activeRes.data.data : {};
+  const lines = [];
+  const now = Date.now();
+  lines.push(`📊 OpenCode Dashboard · ${new Date(now).toISOString().slice(11, 19)} UTC`);
+  lines.push('');
+
+  let anyActive = false; // set true only for an active/waiting session in this dashboard's family
+  if (!mainId) {
+    lines.push('Main: no Telegram session yet.');
+    lines.push('Send a message to start one.');
+    return { text: lines.join('\n'), anyActive };
+  }
+
+  const family = await collectFamily(mainId);
+  const main = family.find((s) => s.id === mainId) || { id: mainId };
+  const cutoff = now - 15 * 60 * 1000;
+  const kids = family
+    .filter((s) => s.id !== mainId)
+    .filter((s) => {
+      const upd = (s.time && (s.time.updated || s.time.idle)) || 0;
+      return activeMap[s.id] || liveMetrics.get(s.id)?.status === 'running' || upd >= cutoff;
+    })
+    .sort((a, b) => ((b.time && b.time.updated) || 0) - ((a.time && a.time.updated) || 0));
+  const shownKids = kids.slice(0, 8);
+
+  const renderOne = async (session, isMain) => {
+    const live = liveMetrics.get(session.id) || null;
+    const info = await metricsFromApi(session);
+    const st = statusOf(session, live, activeMap);
+    if (st.key === 'running' || st.key === 'waiting') anyActive = true;
+    const title = session.title ? truncate(String(session.title), 42) : (isMain ? 'Telegram' : session.id);
+    const agent = info.agent || (live && live.agent) || 'build';
+    const model = info.model || (live && live.model) || null;
+    const speed = Number.isFinite(info.speedTps) ? `${info.speedTps.toFixed(1)} tok/s` : (live && Number.isFinite(live.speedTps) ? `${live.speedTps.toFixed(1)} tok/s` : 'N/A');
+    let ctx = 'N/A';
+    if (Number.isFinite(info.contextUsed) && Number.isFinite(info.contextLimit) && info.contextLimit > 0) {
+      const pct = Math.round((info.contextUsed / info.contextLimit) * 100);
+      ctx = `${fmtTokens(info.contextUsed)} / ${fmtTokens(info.contextLimit)} (${pct}%)`;
+    } else if (Number.isFinite(info.contextUsed)) {
+      ctx = `${fmtTokens(info.contextUsed)} / N/A`;
+    }
+    const startTs = (session.time && session.time.busy) || null;
+    const elapsed = startTs && (st.key === 'running' || st.key === 'waiting') ? ` · ${fmtDuration(now - startTs)}` : '';
+    const head = `${st.icon} ${isMain ? 'MAIN' : 'SUB'} · ${title}`;
+    const l2 = `   ${agent} · ${modelLabel(model)}`;
+    const l3 = `   speed ${speed} · ctx ${ctx}`;
+    const l4 = `   ${st.label}${elapsed}`;
+    return [head, l2, l3, l4].join('\n');
+  };
+
+  lines.push(await renderOne(main, true));
+  if (!shownKids.length) {
+    lines.push('');
+    lines.push('No sub-agents active or recent.');
+  } else {
+    for (const s of shownKids) {
+      lines.push('');
+      lines.push(await renderOne(s, false));
+    }
+    if (kids.length > shownKids.length) {
+      lines.push('');
+      lines.push(`+${kids.length - shownKids.length} older sub-agent(s) hidden.`);
+    }
+  }
+  lines.push('');
+  lines.push('Refresh to update · values from OpenCode runtime');
+  return { text: lines.join('\n'), anyActive };
+}
+
+const DASH_REFRESH_MS = Math.max(5000, Number(process.env.OPENCODE_TELEGRAM_DASH_REFRESH_MS) || 15000);
+const DASH_MAX_TICKS = Math.max(1, Number(process.env.OPENCODE_TELEGRAM_DASH_MAX_TICKS) || 40);
+const dashboards = new Map(); // chatId -> { messageId, timer, ticks, lastText }
+const DASH_KEYBOARD = {
+  inline_keyboard: [[
+    { text: '🔄 Refresh', callback_data: 'dash:refresh' },
+    { text: '✖ Close', callback_data: 'dash:close' },
+  ]],
+};
+
+async function sendOrEditDashboard(chatId, existingMessageId = null) {
+  const key = String(chatId);
+  const dash = await buildDashboard(key);
+  const prev = dashboards.get(key) || { ticks: 0 };
+  let messageId = existingMessageId;
+  if (messageId) {
+    if (prev.lastText !== dash.text || prev.messageId !== messageId) {
+      try {
+        await tg('editMessageText', {
+          chat_id: key,
+          message_id: messageId,
+          text: dash.text,
+          disable_web_page_preview: true,
+          reply_markup: DASH_KEYBOARD,
+        });
+      } catch (e) {
+        if (!/message is not modified/i.test(e.description || '')) throw e;
+      }
+    }
+  } else {
+    const sent = await sendMessageWithRetry(key, dash.text, {
+      disable_web_page_preview: true,
+      reply_markup: DASH_KEYBOARD,
+    });
+    messageId = sent.message_id;
+  }
+  if (prev.timer) clearTimeout(prev.timer);
+  const entry = { messageId, timer: null, ticks: prev.ticks + 1, lastText: dash.text };
+  dashboards.set(key, entry);
+  if (dash.anyActive && entry.ticks < DASH_MAX_TICKS) {
+    entry.timer = setTimeout(() => {
+      const cur = dashboards.get(key);
+      if (!cur || cur.messageId !== messageId) return;
+      sendOrEditDashboard(key, messageId).catch((e) => {
+        if (e && e.code === 429) {
+          log('dashboard auto-refresh paused:', e.message);
+          stopDashboard(key);
+          return;
+        }
+        logErr('dashboard auto-refresh:', e.message);
+      });
+    }, DASH_REFRESH_MS);
+    entry.timer.unref?.();
+  }
+  return messageId;
+}
+
+function stopDashboard(chatId) {
+  const key = String(chatId);
+  const d = dashboards.get(key);
+  if (d && d.timer) clearTimeout(d.timer);
+  dashboards.delete(key);
+}
+
+// Deliver a user message into an already-running session using OpenCode's
+// steer delivery mode. Returns true when a running run existed (handled here),
+// false when no run is active (caller should start a normal run).
+async function steerRunning(chatId, text) {
+  const key = String(chatId);
+  const run = runs.get(key);
+  if (!run) return false;
+  const sid = run.sessionId || chatState(key).sessionId;
+  if (!sid) {
+    await safeSend(key, '⚠️ Steer not delivered: the session ID is not ready yet. Message was NOT queued — please resend shortly.');
+    return true;
+  }
+  const res = await ocApi('POST', `/api/session/${encodeURIComponent(sid)}/prompt`, { text, delivery: 'steer' }, 20000);
+  if (res.ok) {
+    const item = res.data && res.data.data ? res.data.data : null;
+    const delivery = item && item.delivery ? item.delivery : 'steer';
+    const id = item && item.id ? ` (${item.id})` : '';
+    await safeSend(key, `➡️ Steer accepted${id} — delivery=${delivery}; will reach the running agent before its next model call. Session: ${sid}`);
+  } else {
+    await safeSend(
+      key,
+      `❌ Steer rejected (${res.status || 'no response'}): ${truncate(String(res.error || 'unknown error'), 300)}\nMessage was NOT queued and NOT sent to a new session.`
+    );
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Commands and updates
 // ---------------------------------------------------------------------------
 
@@ -2086,6 +2701,17 @@ async function handleCommand(chatId, command, arg) {
       return true;
     }
 
+    case 'dashboard': {
+      if (tgFloodRemainingMs() > 0) {
+        await safeSend(key, `⏳ Telegram rate limit active — try /dashboard again in ${Math.ceil(tgFloodRemainingMs() / 1000)}s.`);
+        return true;
+      }
+      const messageId = await sendOrEditDashboard(key);
+      const d = dashboards.get(key);
+      if (d) d.messageId = messageId;
+      return true;
+    }
+
     case 'voice': {
       const vcfg = resolveVoiceConfig();
       const rawSub = (arg || '').trim();
@@ -2176,7 +2802,53 @@ async function handleCommand(chatId, command, arg) {
   }
 }
 
+async function handleCallbackQuery(cq) {
+  if (!cq || !cq.message || !cq.message.chat) return;
+  const chatId = cq.message.chat.id;
+  if (chatId === undefined || chatId === null || !ALLOWED.has(String(chatId))) return;
+  const key = String(chatId);
+  const data = String(cq.data || '');
+  if (data === 'dash:refresh' && tgFloodRemainingMs() > 0) {
+    try {
+      await tg('answerCallbackQuery', {
+        callback_query_id: cq.id,
+        text: `Telegram rate limit active — try again in ${Math.ceil(tgFloodRemainingMs() / 1000)}s`,
+        show_alert: true,
+      });
+    } catch {}
+    return;
+  }
+  try { await tg('answerCallbackQuery', { callback_query_id: cq.id }); } catch {}
+  if (data === 'dash:refresh') {
+    const messageId = cq.message.message_id;
+    try {
+      await sendOrEditDashboard(key, messageId);
+    } catch (e) {
+      if (e && e.code === 429) {
+        log('dashboard refresh paused:', e.message);
+        return;
+      }
+      logErr('dashboard refresh:', e.message);
+      await safeSend(key, `❌ Dashboard refresh failed: ${e.message}`);
+    }
+  } else if (data === 'dash:close') {
+    stopDashboard(key);
+    try {
+      await tg('editMessageText', {
+        chat_id: key,
+        message_id: cq.message.message_id,
+        text: '📊 Dashboard closed.',
+        disable_web_page_preview: true,
+      });
+    } catch {}
+  }
+}
+
 async function handleUpdate(update) {
+  if (update && update.callback_query) {
+    await handleCallbackQuery(update.callback_query);
+    return;
+  }
   const msg = update && update.message;
   if (!msg) return;
   const chatId = msg.chat && msg.chat.id;
@@ -2210,6 +2882,10 @@ async function handleUpdate(update) {
     }
   }
 
+  if (runs.has(String(chatId))) {
+    await steerRunning(chatId, text);
+    return;
+  }
   if (wantsVoiceReply(text)) {
     enqueueMessage(chatId, text, { voiceOriginated: true, voiceRequestedByText: true });
   } else {
@@ -2227,7 +2903,7 @@ async function pollLoop() {
     try {
       const updates = await tg(
         'getUpdates',
-        { offset: state.offset || undefined, timeout: 30, allowed_updates: ['message'] },
+        { offset: state.offset || undefined, timeout: 30, allowed_updates: ['message', 'callback_query'] },
         { timeoutMs: 45000 }
       );
       backoff = 1000;
@@ -2261,6 +2937,7 @@ function shutdown(signal) {
       if (run.proc && run.proc.pid) process.kill(-run.proc.pid, 'SIGTERM');
     } catch {}
   }
+  for (const key of Array.from(dashboards.keys())) stopDashboard(key);
   saveState();
   try {
     const pid = fs.readFileSync(PID_PATH, 'utf8').trim();
@@ -2275,17 +2952,15 @@ async function main() {
   try { fs.writeFileSync(PID_PATH, String(process.pid), { mode: 0o600 }); } catch {}
   log(`starting opencode-telegram-bot (pid ${process.pid})`);
 
-  let me;
-  try {
-    me = await tg('getMe');
-    log(`bot connected: @${me.username}`);
-  } catch (e) {
-    logErr('getMe failed, exiting:', e.message);
+  let me = null;
+  while (!me) {
     try {
-      const pid = fs.readFileSync(PID_PATH, 'utf8').trim();
-      if (pid === String(process.pid)) fs.unlinkSync(PID_PATH);
-    } catch {}
-    process.exit(1);
+      me = await tg('getMe');
+      log(`bot connected: @${me.username}`);
+    } catch (e) {
+      logErr('getMe failed, retrying in 15s:', e.message);
+      await sleep(15000);
+    }
   }
   const autoWarn = autoApproveWarning();
   if (autoWarn) log(`WARNING: ${autoWarn}`);
@@ -2304,6 +2979,7 @@ async function main() {
         { command: 'cd', description: 'Show or change working directory' },
         { command: 'voice', description: 'Voice replies settings' },
         { command: 'warm', description: 'Warm up the Kaggle voice kernel' },
+        { command: 'dashboard', description: 'Live agents, speed and context' },
       ],
     });
   } catch (e) {
@@ -2325,6 +3001,7 @@ async function main() {
   process.on('uncaughtException', (e) => logErr('uncaughtException:', e));
 
   schedulePendingDrain();
+  eventStreamLoop().catch((e) => logErr('event stream loop:', e));
   await pollLoop();
 }
 
@@ -2371,4 +3048,12 @@ export {
   queuePendingReply,
   drainPendingReplies,
   TG_MAX_INLINE_RETRY_MS,
+  ocApi,
+  buildDashboard,
+  sendOrEditDashboard,
+  steerRunning,
+  handleOcEvent,
+  liveMetrics,
+  eventStreamLoop,
+  handleCallbackQuery,
 };

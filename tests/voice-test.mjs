@@ -342,6 +342,19 @@ globalThis.fetch = async (url, opts = {}) => {
     return jsonResp(job);
   }
 
+  // ---- HF Whisper Space mock routes ----
+  if (u.includes('openai-whisper.hf.space/gradio_api/upload')) {
+    return jsonResp(['/tmp/gradio/hfvoice.ogg']);
+  }
+  if (u.includes('openai-whisper.hf.space/gradio_api/call/predict')) {
+    if ((opts.method || 'GET') === 'POST' && !/\/[0-9a-f-]{8,}$/.test(u)) {
+      return jsonResp({ event_id: 'hf-eid-1' });
+    }
+    if ((opts.method || 'GET') === 'GET') {
+      return sseResp('complete', ['hf transcribed: hello world']);
+    }
+  }
+
   // ---- Kokoro Space mock routes ----
   if (u.includes('/gradio_api/call/generate_first')) {
     if ((opts.method || 'GET') === 'POST' && !/\/[0-9a-f-]{8,}$/.test(u)) {
@@ -392,9 +405,10 @@ function reset() {
   config.voice.maxVoiceChars = savedMaxVoice25;
   assert(dDefault.maxVoiceChars === 12000, 'defaults: missing maxVoiceChars falls back to 12000', String(dDefault.maxVoiceChars));
   assert(d.replyTextAlso === false, 'defaults: replyTextAlso false');
-  assert(d.stt && d.stt.provider === 'kaggle', 'defaults: stt auto -> kaggle (no keys)', d.stt ? d.stt.provider : 'null');
+  assert(d.stt && d.stt.provider === 'hf', 'defaults: stt auto -> hf whisper space (no keys)', d.stt ? d.stt.provider : 'null');
+  assert(d.stt && d.stt.apiUrl === 'https://openai-whisper.hf.space', 'defaults: hf stt apiUrl', d.stt ? d.stt.apiUrl : 'null');
   const dtts = d.tts;
-  assert(dtts && dtts.provider === 'kaggle', 'defaults: tts auto -> kaggle (no keys)', dtts ? dtts.provider : 'null');
+  assert(dtts && dtts.provider === 'kokoro', 'defaults: tts auto -> kokoro hf space (no keys)', dtts ? dtts.provider : 'null');
   assert(dtts && dtts.voice === 'af_heart', 'defaults: kokoro default voice af_heart');
   assert(dtts && dtts.kokoro && dtts.kokoro.lang === 'en-us', 'defaults: kokoro lang en-us');
   assert(dtts && dtts.kokoro && dtts.kokoro.speed === 1, 'defaults: kokoro speed 1');
@@ -491,12 +505,14 @@ function reset() {
   assert(c11 && Buffer.isBuffer(c11.body.raw) && c11.body.raw.length === oggBytes.length, 'STT deepgram raw audio body');
   clearEnv();
 
-  // 12. transcribeVoiceBuffer with null vcfg routes to default kaggle provider (no cold start)
+  // 12. transcribeVoiceBuffer with null vcfg routes to default hf whisper space
   reset();
-  writeFakeKaggleSession();
   const tr12 = await transcribeVoiceBuffer(oggBytes, 'audio/ogg', null);
-  assert(tr12 === 'transcribed: hello world', 'STT null vcfg routes to kaggle', tr12);
-  removeFakeKaggleSession();
+  assert(tr12 === 'hf transcribed: hello world', 'STT null vcfg routes to hf whisper space', tr12);
+  assert(callsContaining('openai-whisper.hf.space/gradio_api/upload').length === 1, 'HF STT uploads audio');
+  const hfCall12 = callsContaining('openai-whisper.hf.space/gradio_api/call/predict').find((c) => c.method === 'POST');
+  assert(hfCall12 && hfCall12.body.raw && hfCall12.body.raw.includes('"transcribe"'), 'HF STT calls predict transcribe', hfCall12 ? hfCall12.body.raw : 'none');
+  assert(lastCallContaining('openai-whisper.hf.space/gradio_api/call/predict/hf-eid-1'), 'HF STT reads SSE stream');
   clearEnv();
 
   // 13. synthesizeSpeech openai TTS: JSON body + Bearer + binary buffer
@@ -693,14 +709,24 @@ function reset() {
   // 30. transcribeVoiceBuffer kaggle: calls /stt with Bearer + multipart, returns text
   reset();
   writeFakeKaggleSession();
-  const sttCfgK = resolveVoiceConfig().stt;
-  assert(sttCfgK && sttCfgK.provider === 'kaggle', 'STT auto resolves to kaggle (no keys)', sttCfgK ? sttCfgK.provider : 'null');
-  const tr30 = await transcribeVoiceBuffer(oggBytes, 'audio/ogg', sttCfgK);
+  const sttCfgK = { provider: 'kaggle', apiKey: '', apiUrl: '', model: '', language: '' };
+  const tr30 = await transcribeVoiceBuffer(oggBytes, 'audio/ogg', { stt: sttCfgK });
   assert(tr30 === 'transcribed: hello world', 'STT kaggle returns text', tr30);
   const c30 = lastCallContaining(KAGGLE_API_BASE + '/stt');
   assert(c30 && String(hdr(c30.headers, 'authorization') || '') === 'Bearer faketoken', 'STT kaggle Authorization Bearer token');
   assert(c30 && c30.body.isFormData, 'STT kaggle multipart FormData');
   assert(c30 && c30.body.files.some((f) => f.field === 'file' && f.name === 'voice.ogg'), 'STT kaggle file field voice.ogg');
+  removeFakeKaggleSession();
+
+  // 30b. HF whisper Space failure automatically falls back to Kaggle
+  reset();
+  writeFakeKaggleSession();
+  overrides.set('openai-whisper.hf.space/gradio_api/upload', { status: 503, json: { error: 'space asleep' } });
+  const sttCfgH = resolveVoiceConfig().stt;
+  assert(sttCfgH && sttCfgH.provider === 'hf', 'STT auto resolves to hf (no keys)', sttCfgH ? sttCfgH.provider : 'null');
+  const tr30b = await transcribeVoiceBuffer(oggBytes, 'audio/ogg', { stt: sttCfgH });
+  assert(tr30b === 'transcribed: hello world', 'HF STT failure falls back to Kaggle', tr30b);
+  assert(lastCallContaining(KAGGLE_API_BASE + '/stt'), 'HF STT fallback calls Kaggle /stt');
   removeFakeKaggleSession();
   clearEnv();
 
@@ -728,6 +754,20 @@ function reset() {
   assert(sv32.length === 1, 'handleVoiceReply kaggle sends voice note');
   assert(sv32 && sv32[0].body.files.some((f) => f.field === 'voice' && f.name === 'reply.ogg' && f.type === 'audio/ogg'), 'handleVoiceReply kaggle reply.ogg audio/ogg', JSON.stringify(sv32 && sv32[0] && sv32[0].body && sv32[0].body.files));
   config.voice.tts.provider = origTtsProv32;
+  removeFakeKaggleSession();
+  clearEnv();
+
+  // 32b. handleVoiceReply kokoro failure automatically falls back to Kaggle
+  reset();
+  writeFakeKaggleSession();
+  const origTtsProv32b = config.voice.tts.provider;
+  config.voice.tts.provider = 'auto';
+  overrides.set('/gradio_api/call/generate_first/kok-eid-1', { body: sseResp('error', 'kokoro down'), contentType: 'text/event-stream' });
+  await handleVoiceReply(chatId, null, 'Short answer.');
+  const sv32b = callsContaining('/sendVoice');
+  assert(sv32b.length === 1, 'handleVoiceReply kokoro failure falls back to kaggle', String(sv32b.length));
+  assert(sv32b[0].body.files.some((f) => f.field === 'voice' && f.name === 'reply.ogg' && f.type === 'audio/ogg'), 'handleVoiceReply kaggle fallback reply.ogg audio/ogg', JSON.stringify(sv32b[0].body.files));
+  config.voice.tts.provider = origTtsProv32b;
   removeFakeKaggleSession();
   clearEnv();
 
